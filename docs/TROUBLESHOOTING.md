@@ -413,6 +413,20 @@ post-tool path then writes `grok_repair_idle` as a Chat Completions
 The user-message path keeps the first answer. A client disconnect is still an
 abort, not this code. The log line is `repair-idle=true`.
 
+Progress alone cannot hold a repair open forever. Separately from the idle,
+the repair read ends at `CODEX_ROUTER_GROK_REPAIR_MAX_MS` (default: the
+stream stall, 10 minutes; `0` disables), measured from the start of the
+repair, and at `CODEX_ROUTER_GROK_REPAIR_MAX_BYTES` of raw repair body
+(default 64 MiB; `0` disables), counted before parsing. Both are absolute:
+withheld deltas and U+2060 keepalives do not extend them. The terminal is the
+same as the idle, with code `grok_repair_ceiling`: the post-tool path writes
+one error frame and never releases the withheld text, and the user-message path
+keeps the first answer. A client disconnect is still an abort. The log line is
+`repair-ceiling=true reason=<time|bytes>` with the repair byte count and no
+text. If it fires on legitimate slow repairs, raise the bound; if it fires
+repeatedly on one turn, Grok is generating without finishing and the turn
+needs to be stopped or moved to another model.
+
 For a quiet worker, run `bin/control activity <thread-id>` from the installed
 checkout (on Windows, `codex-router.ps1 activity <thread-id>` from
 `%LOCALAPPDATA%\codex-router`). The command reads the capability-protected `/v1/activity` endpoint;

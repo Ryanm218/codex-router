@@ -6,6 +6,7 @@
 // from the one service environment every child process inherits.
 export const DEFAULT_GROK_STREAM_STALL_MS = 10 * 60_000;
 export const DEFAULT_GROK_REPAIR_IDLE_MS = 120_000;
+export const DEFAULT_GROK_REPAIR_MAX_BYTES = 64 * 1024 * 1024;
 export const GROK_TRANSPORT_MARGIN_MS = 60_000;
 
 // Undici's default body idle bound and the gateway's configured request
@@ -31,6 +32,35 @@ export function grokRepairIdleMs(environment = process.env) {
   return Number.isFinite(configured) && configured > 0 && configured <= MAX_TIMER_MS
     ? configured
     : DEFAULT_GROK_REPAIR_IDLE_MS;
+}
+
+// Absolute bound on one repair body read. The idle above only limits silence,
+// so a repair whose withheld progress never reaches a terminal would otherwise
+// run until xAI closes the socket. Defaults to the stream stall. Zero disables.
+export function grokRepairMaxMs(environment = process.env) {
+  const fallback = grokStreamStallMs(environment);
+  if (!Object.hasOwn(environment, "CODEX_ROUTER_GROK_REPAIR_MAX_MS")) return fallback;
+  const raw = environment.CODEX_ROUTER_GROK_REPAIR_MAX_MS;
+  if (raw === 0 || raw === "0") return 0;
+  const configured = Number(raw);
+  return Number.isFinite(configured) && configured > 0 && configured <= MAX_TIMER_MS
+    ? configured
+    : fallback;
+}
+
+// Raw bytes one repair body may deliver, counted before parsing so unfinished
+// frames and snapshots are covered. A backstop when the ceiling is disabled or
+// raised. Zero disables.
+export function grokRepairMaxBytes(environment = process.env) {
+  if (!Object.hasOwn(environment, "CODEX_ROUTER_GROK_REPAIR_MAX_BYTES")) {
+    return DEFAULT_GROK_REPAIR_MAX_BYTES;
+  }
+  const raw = environment.CODEX_ROUTER_GROK_REPAIR_MAX_BYTES;
+  if (raw === 0 || raw === "0") return 0;
+  const configured = Number(raw);
+  return Number.isSafeInteger(configured) && configured > 0
+    ? configured
+    : DEFAULT_GROK_REPAIR_MAX_BYTES;
 }
 
 export function grokStreamStallMs(environment = process.env) {

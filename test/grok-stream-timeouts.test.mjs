@@ -3,9 +3,12 @@ import test from "node:test";
 
 import {
   DEFAULT_GROK_REPAIR_IDLE_MS,
+  DEFAULT_GROK_REPAIR_MAX_BYTES,
   DEFAULT_GROK_STREAM_STALL_MS,
   grokGatewayStreamTimeoutSeconds,
   grokRepairIdleMs,
+  grokRepairMaxBytes,
+  grokRepairMaxMs,
   grokStreamStallMs,
   grokTransportIdleTimeoutMs,
 } from "../src/grok-stream-timeouts.mjs";
@@ -38,6 +41,34 @@ test("the Grok repair idle is 120s unless explicitly disabled", () => {
   }
   // The repair idle must not pull the primary-attempt transport down with it.
   assert.equal(grokTransportIdleTimeoutMs({ CODEX_ROUTER_GROK_REPAIR_IDLE_MS: "1000" }), 660_000);
+});
+
+test("the Grok repair ceiling defaults to the stream stall and can be disabled", () => {
+  assert.equal(grokRepairMaxMs({}), DEFAULT_GROK_STREAM_STALL_MS);
+  assert.equal(grokRepairMaxMs({ CODEX_ROUTER_GROK_STREAM_STALL_MS: "90000" }), 90_000);
+  assert.equal(grokRepairMaxMs({ CODEX_ROUTER_GROK_REPAIR_MAX_MS: "45000" }), 45_000);
+  assert.equal(grokRepairMaxMs({ CODEX_ROUTER_GROK_REPAIR_MAX_MS: "0" }), 0);
+  for (const value of ["", "-1", "abc", "Infinity", "3000000000"]) {
+    assert.equal(
+      grokRepairMaxMs({ CODEX_ROUTER_GROK_REPAIR_MAX_MS: value, CODEX_ROUTER_GROK_STREAM_STALL_MS: "90000" }),
+      90_000,
+      value,
+    );
+  }
+});
+
+test("the Grok repair byte cap is 64 MiB unless explicitly disabled", () => {
+  assert.equal(DEFAULT_GROK_REPAIR_MAX_BYTES, 64 * 1024 * 1024);
+  assert.equal(grokRepairMaxBytes({}), DEFAULT_GROK_REPAIR_MAX_BYTES);
+  assert.equal(grokRepairMaxBytes({ CODEX_ROUTER_GROK_REPAIR_MAX_BYTES: "2000" }), 2_000);
+  assert.equal(grokRepairMaxBytes({ CODEX_ROUTER_GROK_REPAIR_MAX_BYTES: "0" }), 0);
+  for (const value of ["", "-1", "abc", "Infinity", "1.5"]) {
+    assert.equal(
+      grokRepairMaxBytes({ CODEX_ROUTER_GROK_REPAIR_MAX_BYTES: value }),
+      DEFAULT_GROK_REPAIR_MAX_BYTES,
+      value,
+    );
+  }
 });
 
 test("every Grok transport bound outlasts the stall guard and never shortens a hop", () => {

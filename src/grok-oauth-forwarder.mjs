@@ -47,7 +47,12 @@ import {
 import { knownServiceTier } from "./request-diagnostics.mjs";
 import { VERSION } from "./version.mjs";
 import { installStableFetchTransport } from "./fetch-transport.mjs";
-import { grokRepairIdleMs, grokTransportIdleTimeoutMs } from "./grok-stream-timeouts.mjs";
+import {
+  grokRepairIdleMs,
+  grokRepairMaxBytes,
+  grokRepairMaxMs,
+  grokTransportIdleTimeoutMs,
+} from "./grok-stream-timeouts.mjs";
 import {
   GROK_REPAIR_STALL_KEEPALIVE,
   grokRepairKeepaliveMs,
@@ -534,10 +539,41 @@ function grokRepairIdleError() {
   return error;
 }
 
-// Settle the idle rejection before canceling the reader. A cancel can resolve
-// the pending read as EOF, and that result must not replace the idle error.
-function readUpstreamChunk(reader, idleMs) {
-  if (!idleMs) return reader.read();
+function grokRepairCeilingError(reason, repairBytes) {
+  const error = new Error(
+    reason === "bytes"
+      ? "Grok's repair body passed the repair byte cap before it finished."
+      : "Grok's repair kept generating past the repair ceiling without finishing.",
+  );
+  error.name = "GrokRepairCeilingError";
+  error.code = "grok_repair_ceiling";
+  error.reason = reason;
+  error.repairBytes = repairBytes;
+  return error;
+}
+
+// Abort wins over any bound that fires in the same moment: a client that has
+// left must never be sent, or logged as, a repair verdict.
+export function classifyRepairReadError(error, signal) {
+  if (signal?.aborted) return "abort";
+  if (error?.name === "GrokRepairIdleError") return "idle";
+  if (error?.name === "GrokRepairCeilingError") return "ceiling";
+  return "other";
+}
+
+// Never awaited: a cancel that does not settle must not delay the verdict.
+function cancelQuietly(reader) {
+  try {
+    Promise.resolve(reader.cancel()).catch(() => {});
+  } catch {
+    // Already released.
+  }
+}
+
+// Settle the rejection before canceling the reader. A cancel can resolve the
+// pending read as EOF, and that result must not replace the bound's error.
+function readUpstreamChunk(reader, waitMs, makeError) {
+  if (waitMs === null) return reader.read();
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (settle, value) => {
@@ -549,9 +585,9 @@ function readUpstreamChunk(reader, idleMs) {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      reject(grokRepairIdleError());
-      reader.cancel().catch(() => {});
-    }, idleMs);
+      reject(makeError());
+      cancelQuietly(reader);
+    }, waitMs);
     timer.unref?.();
     reader.read().then(
       (result) => finish(resolve, result),
@@ -564,21 +600,54 @@ async function consumeResponsesStream(upstreamBody, handlers, {
   idleMs = 0,
   progressIdle = false,
   onIdleReset,
+  maxMs = 0,
+  maxBytes = 0,
 } = {}) {
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let deadline = idleMs ? Date.now() + idleMs : 0;
-  const remaining = () => (idleMs ? Math.max(0, deadline - Date.now()) : 0);
+  let receivedBytes = 0;
+  const startedAt = performance.now();
+  let idleDeadline = idleMs ? startedAt + idleMs : 0;
+  const ceilingDeadline = maxMs ? startedAt + maxMs : 0;
+  const ceilingError = () => grokRepairCeilingError("time", receivedBytes);
   for (;;) {
-    const wait = progressIdle ? remaining() : idleMs;
-    if (progressIdle && idleMs && wait === 0) throw grokRepairIdleError();
-    const { value, done } = await readUpstreamChunk(reader, wait);
+    // Only enabled bounds join the wait. The ceiling is checked before every
+    // read, so a body that is always ready still ends on time; on a tie the
+    // ceiling is reported.
+    const now = performance.now();
+    let wait = null;
+    let makeError;
+    if (ceilingDeadline) {
+      const left = ceilingDeadline - now;
+      if (left <= 0) {
+        cancelQuietly(reader);
+        throw ceilingError();
+      }
+      wait = left;
+      makeError = ceilingError;
+    }
+    if (idleMs) {
+      const left = progressIdle ? idleDeadline - now : idleMs;
+      if (progressIdle && left <= 0) throw grokRepairIdleError();
+      if (wait === null || left < wait) {
+        wait = left;
+        makeError = grokRepairIdleError;
+      }
+    }
+    const { value, done } = await readUpstreamChunk(reader, wait, makeError);
     if (done) break;
+    // Counted before parsing, so unfinished frames and snapshots are covered
+    // and a chunk that crosses the cap is never dispatched.
+    receivedBytes += value?.byteLength ?? 0;
+    if (maxBytes && receivedBytes > maxBytes) {
+      cancelQuietly(reader);
+      throw grokRepairCeilingError("bytes", receivedBytes);
+    }
     const previous = buffer;
     buffer += decoder.decode(value, { stream: true });
     if (progressIdle && repairChunkResetsIdle(previous, buffer)) {
-      if (idleMs) deadline = Date.now() + idleMs;
+      if (idleMs) idleDeadline = performance.now() + idleMs;
       onIdleReset?.(previous, buffer);
     }
     let boundary;
@@ -597,6 +666,8 @@ async function consumeResponsesStream(upstreamBody, handlers, {
   buffer += decoder.decode();
   if (buffer.trim()) dispatchSseBlock(buffer, handlers);
 }
+
+export { consumeResponsesStream as consumeResponsesStreamForTest };
 
 const OPENAI_ROLE_CHUNK = (id, created, model, delta, finishReason = null, extra = {}) => {
   const chunk = {
@@ -912,12 +983,15 @@ async function handleChatCompletions(request, response) {
       }
     } else if (secondUpstream?.body) {
       const repairIdleMs = grokRepairIdleMs();
+      const repairMaxMs = grokRepairMaxMs();
+      const repairMaxBytes = grokRepairMaxBytes();
       const repairKeepaliveGapMs = grokRepairKeepaliveMs();
       const secondState = createTurnState({
         toolNameMapper: (name) => toolNameForCodex(name, { viewImageAlias }),
       });
       let emittedRepairDeltaCount = 0;
       let repairIdle = false;
+      let repairCeiling;
       let lastRepairKeepaliveAt = 0;
       const writeRepairKeepalive = () => {
         if (!wantsStream || !streamStarted) return;
@@ -948,6 +1022,8 @@ async function handleChatCompletions(request, response) {
           }
         }, {
           idleMs: repairIdleMs,
+          maxMs: repairMaxMs,
+          maxBytes: repairMaxBytes,
           progressIdle: true,
           onIdleReset: (previous, next) => {
             if (repairKeepaliveDue(previous, next)) writeRepairKeepalive();
@@ -956,17 +1032,39 @@ async function handleChatCompletions(request, response) {
         repairAttempt.endedAt = Date.now();
       } catch (error) {
         repairAttempt.endedAt = Date.now();
-        if (error?.name === "GrokRepairIdleError" && !controller.signal.aborted) {
+        const kind = classifyRepairReadError(error, controller.signal);
+        if (kind === "idle") {
           repairIdle = true;
           console.error(
             `[grok-oauth] repair-idle=true model=${model} idle_ms=${repairIdleMs} ${upstreamAttemptTiming("repair", repairAttempt)}`,
           );
+        } else if (kind === "ceiling") {
+          repairCeiling = error;
+          console.error(
+            `[grok-oauth] repair-ceiling=true reason=${error.reason} model=${model} max_ms=${repairMaxMs} max_bytes=${repairMaxBytes} repair_bytes=${error.repairBytes ?? 0} ${upstreamAttemptTiming("repair", repairAttempt)}`,
+          );
+        } else if (kind === "abort") {
+          const aborted = error?.name === "AbortError"
+            ? error
+            : controller.signal.reason?.name === "AbortError"
+              ? controller.signal.reason
+              : new DOMException("The client aborted the request.", "AbortError");
+          logUpstreamPhaseFailure("repair", model, repairAttempt, aborted);
+          throw aborted;
         } else {
           logUpstreamPhaseFailure("repair", model, repairAttempt, error);
           throw error;
         }
       }
-      if (repairIdle) {
+      if (repairCeiling) {
+        if (strictAfterToolRepair) {
+          repairFailure = {
+            code: "grok_repair_ceiling",
+            message:
+              "Grok's repair kept generating without finishing, so the router ended it at the repair ceiling.",
+          };
+        }
+      } else if (repairIdle) {
         if (strictAfterToolRepair) {
           repairFailure = {
             code: "grok_repair_idle",
