@@ -142,6 +142,22 @@ test("macOS invalid saved archive settings fail before service or state replacem
   }
 });
 
+test("service renders pass only validated native upload rates", () => {
+  const testRoot = mkdtempSync(path.join(os.tmpdir(), "upload-service-"));
+  try {
+    for (const [platform, script] of [["darwin", "service-macos.mjs"], ["linux", "service-linux.mjs"], ["win32", "service-windows.mjs"]]) {
+      const renderRate = rate => serviceCommand(script, platform, testRoot, "render", "codex", root, {
+        MODEL_ROUTER_UPLOAD_MBPS: rate, CODEX_ROUTER_UPLOAD_MBPS: "2.5",
+      });
+      assert.match(renderRate(undefined), /MODEL_ROUTER_UPLOAD_MBPS[^\d]*2\.5/);
+      assert.doesNotMatch(renderRate("bad;value"), /bad;value|UPLOAD_MBPS/);
+      assert.doesNotMatch(renderRate("0"), /UPLOAD_MBPS/);
+    }
+  } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
 test("all service platforms persist a bounded Z.ai idle override", () => {
   const testRoot = mkdtempSync(path.join(os.tmpdir(), "zai-idle-service-"));
   try {

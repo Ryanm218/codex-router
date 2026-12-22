@@ -39,3 +39,31 @@ decoder window. This changes the transport encoding while preserving the exact
 JSON, images, tool results and model selection. Repeated large images can use
 more wire bytes with the smaller window. The routing regression verifies both
 byte preservation and decoding with a 512 KiB window limit.
+
+## Optional native upload pacing
+
+Set `MODEL_ROUTER_UPLOAD_MBPS=10` in the router process environment for a
+10 Mbps decimal ceiling. Supply it again when rendering or reinstalling a
+background service. Restart the router with the new environment to apply it.
+Values from 1 through 20 may include decimals. An unset, invalid or zero value
+disables pacing. The legacy `CODEX_ROUTER_UPLOAD_MBPS` is read only when the
+primary variable is absent. To undo, remove both variables or set the primary
+to zero, regenerate any installed service with that setting and restart.
+
+Each process shares one FIFO across native turns, compaction, native vision,
+agent payload relays and native image/search POSTs. Each attempt streams the
+encoded bytes in slices of at most 8 KiB. Bodies of 16 KiB or less after
+compression, replies and routed providers bypass the limit. When pacing is
+enabled, native WebSocket candidates over 16 KiB of plain JSON choose HTTP
+before opening a socket. Compression can then make them small enough to bypass
+pacing. Most long conversations may therefore use HTTP.
+
+This limits production of request bytes. Timer delays can reduce throughput.
+Socket buffering, TLS, retransmission, other processes and small requests can
+still cause bursts. Pick a ceiling below the sustained upload capacity.
+At 10 Mbps, 1.5 MB takes at least about 1.2 seconds by itself. At 3 Mbps
+it takes about four seconds. Concurrent transfers share that capacity.
+Pacing consumes existing timeouts, including the vision deadline and the
+retry budget. Very slow transfers can cause a client to time out and resend.
+Paced requests refuse redirects and do not transparently replay a 421.
+Use the final upstream URL. The router's delivery policy still controls retries.

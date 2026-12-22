@@ -1,3 +1,4 @@
+import { createNativeUpload, uploadMbps } from "./native-upload.mjs";
 import { AGENT_PAYLOAD_RELAY_TOOL, agentRelayHeaders, agentRelayError, parseAgentRelayResponse } from "./agent-payload-relay.mjs";
 import { compatibilityLayerError } from "./compatibility-layer-state.mjs";
 import { rejectGenerationRedirect } from "./generation-redirect.mjs";
@@ -448,6 +449,8 @@ function isGrokOauthRoute(route) {
   return Boolean(route) && canonicalProviderId(route.provider) === "grok-oauth";
 }
 
+const nativeUpload = createNativeUpload(uploadMbps());
+
 // Grok keeps its stall-guard-sized pool. Local Ollama uses a separate pool
 // whose headers and body idle bounds outlast its LiteLLM timeout.
 async function fetchForRoute(route, url, init) {
@@ -460,6 +463,7 @@ async function fetchForRoute(route, url, init) {
   if (route && canonicalProviderId(route.provider) === "local") {
     return rejectGenerationRedirect(await longIdleStreamFetch(url, init, { bodyTimeoutMs: LOCAL_TRANSPORT_IDLE_TIMEOUT_MS }));
   }
+  if (!route) return rejectGenerationRedirect(await nativeUpload.fetch(url, init));
   return rejectGenerationRedirect(await fetch(url, init));
 }
 
@@ -2047,7 +2051,7 @@ async function relayEncryptedAgentPayloadOnce(
     ],
     tool_choice: { type: "function", name: AGENT_PAYLOAD_RELAY_TOOL },
   };
-  const upstream = await fetch(nativeTarget("/responses", ""), {
+  const upstream = await nativeUpload.fetch(nativeTarget("/responses", ""), {
     method: "POST",
     headers: { ...headers, Accept: "text/event-stream" },
     body: JSON.stringify(body),
@@ -2246,7 +2250,7 @@ async function visionEvidenceFor(url, engine, request, effort, question = "") {
   // only be reached with the headers this very request arrived with. The router
   // never stores those.
   const nativeCall = request
-    ? { baseUrl: NATIVE_BASE, headers: nativeHeaders(request) }
+    ? { baseUrl: NATIVE_BASE, headers: nativeHeaders(request), fetchImpl: nativeUpload.fetch }
     : undefined;
   // For a native engine the account is part of the identity of a transcript
   // too. That call is authorized by the caller's live session, and a cache hit
@@ -5165,19 +5169,14 @@ async function handleResponses(request, response, requestUrl) {
           bufferNativeStream = true;
         }
       }
-      nativeWsTransport = !compactV1 && !compactV2 && nativeWebSocketTransportSelected();
+      const encoded = Buffer.from(JSON.stringify(native), "utf8");
+      // Choose before acquiring a socket. Large JSON frames use HTTP so
+      // compression and pacing never split one turn into several WS messages.
+      nativeWsTransport = !compactV1 && !compactV2 && !nativeUpload.large(encoded.length) &&
+        nativeWebSocketTransportSelected();
       target = nativeTarget(requestUrl.pathname);
       headers = nativeHeaders(request);
-      // The native WebSocket transport speaks JSON frames, never a zstd
-      // Content-Encoding, so its turns keep the plain replayable body.
-      if (nativeWsTransport) {
-        routedBody = Buffer.from(JSON.stringify(native), "utf8");
-      } else {
-        routedBody = await compressedNativeBody(
-          Buffer.from(JSON.stringify(native), "utf8"),
-          headers,
-        );
-      }
+      routedBody = nativeWsTransport ? encoded : await compressedNativeBody(encoded, headers);
       nativePreparedPayload = native;
     }
 
@@ -5235,12 +5234,13 @@ async function handleResponses(request, response, requestUrl) {
     if (!route && !compactV1 && !compactV2 && upstream.status === 400 &&
         imageBudget?.imageReferencesSeen > imageBudget?.imageReferencesDropped &&
         nothingRelayed(response)) {
-      let bodyText = await peekFailedBodyText(upstream, controller.signal);
+      let peek = await peekFailedBodyText(upstream, controller.signal);
       for (let attempt = 1;
         attempt <= IMAGE_REJECTION_MAX_RETRIES &&
         !controller.signal.aborted && nothingRelayed(response) &&
-        (isImagePayloadRejection({ status: upstream.status, bodyText }) ||
-          bodyText.trim() === '{"detail":"Bad Request"}');
+        peek.complete && upstream.status === 400 &&
+        (isImagePayloadRejection({ status: upstream.status, bodyText: peek.bodyText }) ||
+          peek.bodyText.trim() === '{"detail":"Bad Request"}');
         attempt += 1) {
         const limits = tighterImageBudget(imageBudget, { keepNewest: 1 });
         if (!limits) break;
@@ -5262,7 +5262,8 @@ async function handleResponses(request, response, requestUrl) {
         });
         upstreamRetries = (upstreamRetries || 0) + 1;
         upstreamStatus = upstream.status;
-        bodyText = upstream.ok ? "" : await peekFailedBodyText(upstream, controller.signal);
+        if (upstream.status !== 400) break;
+        peek = await peekFailedBodyText(upstream, controller.signal);
       }
     }
     // Time until the upstream chain answered the request. Everything before
@@ -6636,6 +6637,7 @@ async function handleNativeRequest(request, response, requestUrl, defaultModel) 
         signal: controller.signal,
       },
       {
+        fetchImpl: nativeUpload.fetch,
         // Images do not retry. The retryable statuses were chosen to mean "no
         // response was obtained", but that is reasoning rather than something
         // observable from here, and Cloudflare can emit 520 after reaching the

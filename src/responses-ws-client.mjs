@@ -1,3 +1,5 @@
+import { uploadMbps } from "./native-upload.mjs";
+
 // The client half of the Responses WebSocket protocol
 // (`responses_websockets=2026-02-06`). The local edge in responses-websocket.mjs
 // speaks this protocol as a *server* for Codex; this module speaks it as a
@@ -589,6 +591,8 @@ export function responsesWebSocketTransportUsable(environment = process.env, exe
 // shell-set value survives the launchd/systemd/Task Manager boundary.
 export function responsesWsServiceEnvironment(environment = process.env) {
   const values = {};
+  const rate = uploadMbps(environment);
+  if (rate) values.MODEL_ROUTER_UPLOAD_MBPS = String(rate);
   for (const name of [
     "MODEL_ROUTER_NATIVE_TRANSPORT",
     "CODEX_ROUTER_NATIVE_TRANSPORT",

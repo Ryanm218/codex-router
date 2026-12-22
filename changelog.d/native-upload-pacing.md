@@ -1,0 +1,1 @@
+- **Native Codex uploads can share a configurable speed limit.** Set `MODEL_ROUTER_UPLOAD_MBPS=10` to pace large request bodies across concurrent turns. Pacing defaults to off. Screenshot retries now read the rejection text correctly after a native HTTP 400.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -143,8 +143,9 @@ function largeNativeTurn() {
   };
 }
 
-function startRouter({ nativePort, routerPort, stateDir, backoffMs = 20, retries, deliveryPolicy }) {
+function startRouter({ nativePort, routerPort, stateDir, backoffMs = 20, retries, deliveryPolicy, overrides }) {
   return run({
+    ...overrides,
     CODEX_ROUTER_PORT: String(routerPort),
     CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${nativePort}/backend-api/codex`,
     CODEX_ROUTER_GATEWAY_BASE_URL: `http://127.0.0.1:${nativePort}/v1`,
@@ -200,10 +201,13 @@ test("native turns bound screenshot history before reaching the backend", async 
   }
 });
 
-test("native image 400 retries with fewer older screenshots", async () => {
+for (const rate of ["0", "10"]) test(`native image 400 retries with fewer older screenshots (Mbps ${rate})`, async () => {
   const attempts = [];
   const native = await mockServer(async (request, response) => {
-    const payload = JSON.parse((await readBody(request)).text);
+    const received = await readBody(request);
+    assert.equal(Number(request.headers["content-length"]), received.raw.length);
+    assert.equal(request.headers["transfer-encoding"], undefined);
+    const payload = JSON.parse(received.text);
     const images = payload.input.flatMap((item) => item.output || [])
       .filter((part) => part.type === "input_image");
     attempts.push(images);
@@ -217,12 +221,12 @@ test("native image 400 retries with fewer older screenshots", async () => {
   });
   const stateDir = stateDirectory();
   const routerPort = await openPort();
-  const router = startRouter({ nativePort: native.port, routerPort, stateDir });
+  const router = startRouter({ nativePort: native.port, routerPort, stateDir, overrides: { MODEL_ROUTER_UPLOAD_MBPS: rate } });
   try {
     await waitFor(`${routerBase(routerPort)}/models`, router);
     const input = Array.from({ length: 5 }, (_, index) => ({
       type: "function_call_output", call_id: `capture-${index}`,
-      output: [{ type: "input_image", image_url: `data:image/jpeg;base64,${"A".repeat(400)}${index}` }],
+      output: [{ type: "input_image", image_url: `data:image/jpeg;base64,${rate === "0" ? "A".repeat(400) : randomBytes(24000).toString("base64")}${index}` }],
     }));
     const result = await fetch(`${routerBase(routerPort)}/responses`, {
       method: "POST",
@@ -271,6 +275,52 @@ test("default POST policy never replays after the origin consumed and executed t
     assert.equal(event.upstreamAttempts[0].deliveryState, "possibly_sent");
     assert.equal(event.upstreamAttempts[0].retryScheduled, false);
     assert.equal(router.testErrors().includes("native upstream retry "), false);
+  } finally {
+    await stopChild(router);
+    native.server.closeAllConnections();
+    await closeServer(native.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("large WS candidates use paced HTTP and replay identical compressed bytes on an allowed retry", async () => {
+  const attempts = [];
+  const native = await mockServer(async (request, response) => {
+    const started = performance.now();
+    const body = await readBody(request);
+    attempts.push({ ...body, length: request.headers["content-length"], ms: performance.now() - started });
+    if (attempts.length === 1) return request.socket.destroy();
+    response.writeHead(429, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "synthetic limit" } }));
+  });
+  let upgrades = 0;
+  native.server.on("upgrade", (_, socket) => { upgrades++; socket.destroy(); });
+  const stateDir = stateDirectory();
+  const routerPort = await openPort();
+  const router = startRouter({
+    nativePort: native.port, routerPort, stateDir, deliveryPolicy: "availability", retries: 1,
+    overrides: { MODEL_ROUTER_UPLOAD_MBPS: "2", MODEL_ROUTER_NATIVE_TRANSPORT: "websocket" },
+  });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const input = Array.from({ length: 2400 }, (_, i) => createHash("sha256").update(String(i)).digest("hex")).join("");
+    const result = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { Authorization: "Bearer synthetic-native-caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", stream: true, input }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(result.status, 429, await result.text());
+    assert.equal(upgrades, 0);
+    assert.equal(attempts.length, 2);
+    for (const attempt of attempts) {
+      assert.equal(attempt.encoding, "zstd");
+      assert.ok(attempt.text.includes(input));
+      assert.equal(Number(attempt.length), attempt.raw.length);
+      assert.ok(attempt.raw.length > 65536);
+      assert.ok(attempt.ms >= (attempt.raw.length - 16384) / 250, "body arrived in a burst");
+    }
+    assert.deepEqual(attempts[1].raw, attempts[0].raw);
   } finally {
     await stopChild(router);
     native.server.closeAllConnections();
@@ -813,6 +863,35 @@ test("an image generation is never retried, however retryable the failure looks"
       1,
       `a billed image generation was sent ${attempts.length} times`,
     );
+  } finally {
+    await stopChild(router);
+    await closeServer(native.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a paced billed image redirect is refused without replay or Location", async () => {
+  let attempts = 0;
+  const native = await mockServer(async (request, response) => {
+    attempts++;
+    const { raw } = await readBody(request);
+    assert.ok(raw.length > 16384);
+    response.writeHead(307, { Location: "/must-not-follow" });
+    response.end();
+  });
+  const stateDir = stateDirectory();
+  const routerPort = await openPort();
+  const router = startRouter({ nativePort: native.port, routerPort, stateDir, overrides: { MODEL_ROUTER_UPLOAD_MBPS: "10" } });
+  try {
+    await waitFor(`${routerBase(routerPort)}/models`, router);
+    const result = await fetch(`${routerBase(routerPort)}/images/generations`, {
+      method: "POST", redirect: "manual",
+      headers: { Authorization: "Bearer caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-image-1", prompt: randomBytes(32000).toString("hex") }),
+    });
+    assert.equal(result.status, 502, await result.text());
+    assert.equal(result.headers.get("location"), null);
+    assert.equal(attempts, 1);
   } finally {
     await stopChild(router);
     await closeServer(native.server);

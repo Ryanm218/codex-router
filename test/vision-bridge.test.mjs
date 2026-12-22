@@ -241,6 +241,7 @@ test("a bridged model advertises image input when the engine is local", () => {
 test("describeImage calls a local engine over chat completions, no auth", async () => {
   let seen;
   const text = await describeImage({
+    nativeCall: { fetchImpl: () => assert.fail("only native vision may use the native transport") },
     engine: localVisionEngine({ local: { model: "moondream", baseUrl: "http://127.0.0.1:11434/v1" } }),
     imageUrl: "data:image/png;base64,AAAA",
     gatewayBase: "http://unused/v1",
@@ -877,6 +878,7 @@ test("response text is read from both Responses and chat-completions shapes", ()
 test("describeImage sends the image to the engine's gateway model", async () => {
   let seen;
   const text = await describeImage({
+    nativeCall: { fetchImpl: () => assert.fail("only native vision may use the native transport") },
     engine: FLASH_VISION,
     imageUrl: "data:image/png;base64,AAAA",
     gatewayBase: "http://127.0.0.1:4100/v1",
@@ -1015,23 +1017,24 @@ test("describeImage sends a native engine to the Codex backend with the caller's
     nativeCall: {
       baseUrl: "https://chatgpt.com/backend-api/codex",
       headers: { Authorization: "Bearer caller-session", "chatgpt-account-id": "acct-1" },
+      fetchImpl: async (url, init) => {
+        seen = { url, headers: init.headers, body: JSON.parse(init.body) };
+        return new Response(
+          [
+            'data: {"type":"response.output_text.delta","delta":"## Summary\\n"}',
+            "",
+            'data: {"type":"response.output_text.delta","delta":"An invoice."}',
+            "",
+            'data: {"type":"response.completed","response":{"status":"completed","output":[]}}',
+            "",
+            "data: [DONE]",
+            "",
+          ].join("\n"),
+          { status: 200 },
+        );
+      },
     },
-    fetchImpl: async (url, init) => {
-      seen = { url, headers: init.headers, body: JSON.parse(init.body) };
-      return new Response(
-        [
-          'data: {"type":"response.output_text.delta","delta":"## Summary\\n"}',
-          "",
-          'data: {"type":"response.output_text.delta","delta":"An invoice."}',
-          "",
-          'data: {"type":"response.completed","response":{"status":"completed","output":[]}}',
-          "",
-          "data: [DONE]",
-          "",
-        ].join("\n"),
-        { status: 200 },
-      );
-    },
+    fetchImpl: () => assert.fail("native vision must use the supplied native transport"),
   });
   assert.equal(seen.url, "https://chatgpt.com/backend-api/codex/responses");
   // The gateway credential must never travel to the native backend, and the

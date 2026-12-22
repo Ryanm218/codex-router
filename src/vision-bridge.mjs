@@ -912,7 +912,8 @@ export async function describeImage({
   const timeout = AbortSignal.timeout(timeoutMs);
   let upstream;
   try {
-    upstream = await fetchImpl(request.url, {
+    const send = engine.native ? nativeCall?.fetchImpl ?? fetchImpl : fetchImpl;
+    upstream = await send(request.url, {
       method: "POST",
       redirect: "manual",
       headers: request.headers,
