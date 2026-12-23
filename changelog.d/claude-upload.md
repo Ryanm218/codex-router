@@ -1,0 +1,1 @@
+- **Routed Claude requests now report local gateway upload timings.** Quiet logs include prepared bytes, local write rate, response header latency and attempt counts without message content. Claude traffic remains unpaced.

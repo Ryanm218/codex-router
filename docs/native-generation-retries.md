@@ -84,3 +84,27 @@ the result. Backpressure and concurrent requests reduce individual rates.
 `limit_mbps` is shared per process. These measurements describe application
 pacing and exclude server response time. Socket buffering, TLS and retransmits
 make actual WAN throughput different.
+
+## Routed Claude observations
+
+The Responses handler logs one `[codex-router] claude_upload` JSON line per
+`custom/claude-*` dispatch on the custom provider, including retries and
+failover, even in quiet mode. This does not apply native pacing. Direct Claude
+sessions and separate vision bridge calls bypass this observer.
+
+- `at` records settlement in UTC. The `surface` hint is `claude` for the
+  Anthropic adapter and `responses` otherwise (including Codex). Any caller
+  can supply this hint. It has no authority and cannot identify a user.
+- `dispatch` counts router fetch calls across destinations for this handler.
+  `claudeAttempt` counts just the matching calls. Repeats can include
+  rebuilds or failover. Retries inside downstream services are invisible.
+- `bytes` measures the prepared body before gateway rewrites, even on error.
+  `writeMs` spans Undici sending headers to local acceptance of the body.
+  `localWriteMbps` uses that interval and can be extremely high for buffered
+  writes. Missing or interrupted samples have null timing and rate. A zero
+  interval gives a null rate. Neither field proves delivery or measures WAN
+  throughput. `loopback` identifies a local gateway URL.
+- `headersMs` measures dispatch to response headers, including generation
+  when the gateway buffers a reply. `status` is the HTTP status. A rejected
+  fetch (including a refused redirect) sets `error` true and leaves status
+  and timings null. HTTP error responses still have a status.

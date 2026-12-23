@@ -485,7 +485,7 @@ export async function handleClaudeRequest(request, response, route, { responsesU
       if (request.aborted || response.destroyed) abort();
       const upstream = await directLoopbackFetch(responsesUrl, {
         method: "POST",
-        headers: { "content-type": "application/json", accept: payload.stream ? "text/event-stream" : "application/json" },
+        headers: { "x-router-surface": "claude", "content-type": "application/json", accept: payload.stream ? "text/event-stream" : "application/json" },
         body: JSON.stringify(payload),
         signal: controller.signal,
       });

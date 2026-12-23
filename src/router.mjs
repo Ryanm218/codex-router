@@ -39,6 +39,7 @@ import { compactionInstructionBoundary } from "./compaction-instructions.mjs";
 import { handlePanelRequest, isPanelRoute } from "./desktop-panel.mjs";
 import { handleGeminiRequest, isGeminiRoute } from "./gemini-surface.mjs";
 import { handleCursorRequest, isCursorRoute } from "./cursor-surface.mjs";
+import { observeClaudeUploads } from "./claude-upload.mjs";
 import { handleClaudeRequest, isClaudeRoute } from "./claude-surface.mjs";
 import { routedClientModels } from "./routed-client-models.mjs";
 import {
@@ -4288,6 +4289,7 @@ function logFailover(from, to, reason, status, outcome) {
 // caller should switch to, or undefined to keep the original failure -- which
 // is the honest answer whenever no candidate can serve this conversation.
 async function attemptModelFailover({
+  dispatchRoute,
   request,
   response,
   payload,
@@ -4359,7 +4361,7 @@ async function attemptModelFailover({
       // `/activity` must not credit that wait to the provider that failed.
       progress?.setRoute({ provider: canonicalProviderId(model.provider), model: model.slug });
       progress?.attempt();
-      upstream = await fetchForRoute(model, built.target, {
+      upstream = await dispatchRoute(model, built.target, {
         method: "POST",
         headers: built.headers,
         body: built.body,
@@ -4420,6 +4422,7 @@ async function attemptModelFailover({
 // member answers, a member rejects the request itself, the budget runs out, or
 // the pool is empty. `onFailed(model, status, reason)` meters each failed hop.
 async function attemptFreePoolFailover({
+  dispatchRoute,
   request,
   response,
   payload,
@@ -4466,7 +4469,7 @@ async function attemptFreePoolFailover({
       }
       progress?.setRoute({ provider: canonicalProviderId(model.provider), model: model.slug });
       progress?.attempt();
-      upstream = await fetchForRoute(model, built.target, {
+      upstream = await dispatchRoute(model, built.target, {
         method: "POST",
         headers: built.headers,
         body: built.body,
@@ -4557,10 +4560,11 @@ async function handleResponses(request, response, requestUrl) {
   };
   response.once("finish", () => finishTiming("response_finished"));
   response.once("close", () => finishTiming("connection_closed"));
+  const dispatchRoute = observeClaudeUploads(fetchForRoute, request.headers["x-router-surface"] === "claude");
   const fetchObservedForRoute = async (attemptRoute, url, init) => {
     timing.mark("firstGatewayDispatchMs");
     activity.progress.attempt();
-    const upstream = await fetchForRoute(attemptRoute, url, init);
+    const upstream = await dispatchRoute(attemptRoute, url, init);
     activity.progress.headers();
     timing.mark("firstGatewayHeadersMs");
     return upstream;
@@ -5401,6 +5405,7 @@ async function handleResponses(request, response, requestUrl) {
           responseStartMs: upstreamLatencyMs,
         }, { ...diagnostics, freePoolReason: poolVerdict.reason });
         const moved = await attemptFreePoolFailover({
+          dispatchRoute,
           progress: activity.progress,
           request,
           response,
@@ -5447,6 +5452,7 @@ async function handleResponses(request, response, requestUrl) {
         // rejection again.
         recordProviderCooldown(route.provider, verdict);
         const moved = await attemptModelFailover({
+          dispatchRoute,
           progress: activity.progress,
           request,
           response,

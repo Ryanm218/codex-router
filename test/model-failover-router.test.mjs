@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { callerBaseUrl } from "../src/caller-auth.mjs";
+import { callerBaseUrl, claudeBaseUrl } from "../src/caller-auth.mjs";
 import { openPort } from "./port-pool.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -2414,6 +2414,66 @@ test("compact overflow without a larger window is a translated context error", a
     assert.doesNotMatch(result.body, /litellm\.BadRequestError/);
     assert.doesNotMatch(result.body, /Available Model Group Fallbacks/);
     assert.doesNotMatch(child.testErrors(), /compaction\/context_length/);
+  } finally {
+    await stopChild(child);
+    await closeServer(gw.server);
+  }
+});
+
+test("Claude upload observations distinguish simultaneous surfaces in quiet mode", async (t) => {
+  const received = [];
+  const gw = await gateway(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (JSON.parse(Buffer.concat(chunks)).model === PRIMARY.gatewayModel) return quotaResponse(response);
+    received.push({ bytes: Buffer.concat(chunks).length, hint: request.headers["x-router-surface"] });
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(contentSse("private-reply"));
+  });
+  const port = await openPort();
+  const model = "custom/claude-test";
+  const child = run(routerEnv(gw.port, port), {
+    chain: [model],
+    userModels: [{
+      ...GROQ_CANDIDATE, slug: model, upstreamModel: "claude-test", gatewayModel: "custom-claude-test",
+      provider: "custom", endpoint: { baseUrl: `http://127.0.0.1:${gw.port}/v1`, protocol: "openai-responses", keyless: true },
+    }],
+  });
+  try {
+    await waitFor(`http://127.0.0.1:${port}/health`, child);
+    const [a, b] = await Promise.all([
+      readRouted(port, { ...TURN_BODY, model, input: "private-request".repeat(10000) }, { headers: { "x-router-surface": "unknown" } }),
+      fetch(`${claudeBaseUrl(port, CALLER_KEY)}/v1/messages`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "codex_router/anthropic/" + model, max_tokens: 64, stream: true,
+          messages: [{ role: "user", content: "private-request" }] }),
+      }),
+    ]);
+    assert.equal(a.status, 200, a.body.slice(0, 300));
+    assert.match(await b.text(), /private-reply/);
+    assert.equal(b.status, 200);
+    assert.equal(received.length, 2);
+    assert.ok(received.every((r) => !r.hint));
+    const samples = child.testErrors().split("\n").filter((l) => l.includes(" claude_upload "))
+      .map((l) => JSON.parse(l.split(" claude_upload ")[1]));
+    t.diagnostic(JSON.stringify(samples));
+    assert.equal(samples.length, 2);
+    assert.doesNotMatch(JSON.stringify(samples), /private-|test-goal|capability|127\.0\.0\.1/);
+    assert.deepEqual(samples.map((s) => s.bytes).sort(), received.map((r) => r.bytes).sort());
+    assert.ok(samples.find((s) => s.surface === "responses").bytes > 140000);
+    assert.ok(samples.find((s) => s.surface === "claude").bytes < 10000);
+    for (const s of samples) {
+      assert.equal(s.loopback, true);
+      assert.equal(s.status, 200);
+      assert.equal(s.dispatch, 1);
+      assert.ok(Number.isFinite(s.writeMs) && s.writeMs >= 0 && s.headersMs >= s.writeMs);
+    }
+    const moved = await readRouted(port, TURN_BODY);
+    assert.equal(moved.status, 200, child.testErrors());
+    assert.equal(received.length, 3);
+    const last = child.testErrors().split("\n").filter((l) => l.includes(" claude_upload "));
+    assert.equal(last.length, 3);
+    assert.equal(JSON.parse(last.at(-1).split(" claude_upload ")[1]).dispatch, 2);
   } finally {
     await stopChild(child);
     await closeServer(gw.server);
