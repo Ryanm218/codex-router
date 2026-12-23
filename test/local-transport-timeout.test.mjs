@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
+import { isRoutedClaude } from "../src/claude-upload.mjs";
 import { rejectGenerationRedirect } from "../src/generation-redirect.mjs";
 import { localTimeoutSeconds, localTransportIdleTimeoutMs } from "../src/local-timeouts.mjs";
 
@@ -21,7 +22,8 @@ test("router preserves transport selection and rejects generation redirects on e
   // Load only the real transport selector: importing router.mjs starts a server.
   for (const [route, transport, timeout] of [
     [undefined, "native", undefined],
-    [{ provider: "custom" }, "ordinary", undefined],
+    [{ provider: "custom", slug: "custom/other" }, "ordinary", undefined],
+    [{ provider: "custom", slug: "custom/claude-test" }, "claude", undefined],
     [{ provider: "local" }, "long-idle", 660_000],
     [{ provider: "grok-oauth" }, "long-idle", 300_000],
   ]) {
@@ -38,7 +40,8 @@ test("router preserves transport selection and rejects generation redirects on e
       };
       const fetchForRoute = runInNewContext(`(${block})`, {
         fetch: send("ordinary"), longIdleStreamFetch: send("long-idle"),
-        nativeUpload: { fetch: send("native") },
+        nativeUpload: { fetch: send("native"), fetchClaude: send("claude") },
+        isRoutedClaude,
         isGrokOauthRoute: model => model?.provider === "grok-oauth",
         canonicalProviderId: provider => provider,
         GROK_TRANSPORT_IDLE_TIMEOUT_MS: 300_000, LOCAL_TRANSPORT_IDLE_TIMEOUT_MS: 660_000,

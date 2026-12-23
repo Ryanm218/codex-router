@@ -1,0 +1,1 @@
+- **Routed Claude uploads now share the Codex pacing budget.** The configured rate applies across both clients for bodies over 16 KiB. Claude pacing records carry a route label.

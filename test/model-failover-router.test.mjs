@@ -2432,7 +2432,7 @@ test("Claude upload observations distinguish simultaneous surfaces in quiet mode
   });
   const port = await openPort();
   const model = "custom/claude-test";
-  const child = run(routerEnv(gw.port, port), {
+  const child = run({ ...routerEnv(gw.port, port), MODEL_ROUTER_UPLOAD_MBPS: "10" }, {
     chain: [model],
     userModels: [{
       ...GROQ_CANDIDATE, slug: model, upstreamModel: "claude-test", gatewayModel: "custom-claude-test",
@@ -2446,7 +2446,7 @@ test("Claude upload observations distinguish simultaneous surfaces in quiet mode
       fetch(`${claudeBaseUrl(port, CALLER_KEY)}/v1/messages`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ model: "codex_router/anthropic/" + model, max_tokens: 64, stream: true,
-          messages: [{ role: "user", content: "private-request" }] }),
+          messages: [{ role: "user", content: "private-request".repeat(4000) }] }),
       }),
     ]);
     assert.equal(a.status, 200, a.body.slice(0, 300));
@@ -2461,18 +2461,26 @@ test("Claude upload observations distinguish simultaneous surfaces in quiet mode
     assert.doesNotMatch(JSON.stringify(samples), /private-|test-goal|capability|127\.0\.0\.1/);
     assert.deepEqual(samples.map((s) => s.bytes).sort(), received.map((r) => r.bytes).sort());
     assert.ok(samples.find((s) => s.surface === "responses").bytes > 140000);
-    assert.ok(samples.find((s) => s.surface === "claude").bytes < 10000);
+    assert.ok(samples.find((s) => s.surface === "claude").bytes > 59000);
     for (const s of samples) {
       assert.equal(s.loopback, true);
       assert.equal(s.status, 200);
       assert.equal(s.dispatch, 1);
       assert.ok(Number.isFinite(s.writeMs) && s.writeMs >= 0 && s.headersMs >= s.writeMs);
     }
-    const moved = await readRouted(port, TURN_BODY);
+    const small = await readRouted(port, { ...TURN_BODY, model });
+    assert.equal(small.status, 200);
+    assert.ok(received[2].bytes <= 16384);
+    const moved = await readRouted(port, { ...TURN_BODY, input: "private-request".repeat(2000) });
     assert.equal(moved.status, 200, child.testErrors());
-    assert.equal(received.length, 3);
+    assert.equal(received.length, 4);
+    const paced = child.testErrors().split("\n").filter(l => l.includes(" upload_pace "))
+      .map(l => JSON.parse(l.split(" upload_pace ")[1]));
+    t.diagnostic(JSON.stringify(paced));
+    assert.deepEqual(paced.map(s => s.bytes).sort(), received.map(r => r.bytes).filter(n => n > 16384).sort());
+    assert.ok(paced.every(s => s.route === "claude" && s.state === "complete" && s.limit_mbps === 10));
     const last = child.testErrors().split("\n").filter((l) => l.includes(" claude_upload "));
-    assert.equal(last.length, 3);
+    assert.equal(last.length, 4);
     assert.equal(JSON.parse(last.at(-1).split(" claude_upload ")[1]).dispatch, 2);
   } finally {
     await stopChild(child);

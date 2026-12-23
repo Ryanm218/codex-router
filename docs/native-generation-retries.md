@@ -40,7 +40,7 @@ JSON, images, tool results and model selection. Repeated large images can use
 more wire bytes with the smaller window. The routing regression verifies both
 byte preservation and decoding with a 512 KiB window limit.
 
-## Optional native upload pacing
+## Optional shared upload pacing
 
 Set `MODEL_ROUTER_UPLOAD_MBPS=10` in the router process environment for a
 10 Mbps decimal ceiling. Supply it again when rendering or reinstalling a
@@ -51,9 +51,10 @@ primary variable is absent. To undo, remove both variables or set the primary
 to zero, regenerate any installed service with that setting and restart.
 
 Each process shares one FIFO across native turns, compaction, native vision,
-agent payload relays and native image/search POSTs. Each attempt streams the
+agent payload relays, native image/search POSTs and routed Claude requests
+(custom provider with a `custom/claude-*` slug). Each attempt streams the
 encoded bytes in slices of at most 8 KiB. Bodies of 16 KiB or less after
-compression, replies and routed providers bypass the limit. When pacing is
+compression, replies and other routed providers bypass the limit. When pacing is
 enabled, native WebSocket candidates over 16 KiB of plain JSON choose HTTP
 before opening a socket. Compression can then make them small enough to bypass
 pacing. Most long conversations may therefore use HTTP.
@@ -89,8 +90,12 @@ make actual WAN throughput different.
 
 The Responses handler logs one `[codex-router] claude_upload` JSON line per
 `custom/claude-*` dispatch on the custom provider, including retries and
-failover, even in quiet mode. This does not apply native pacing. Direct Claude
-sessions and separate vision bridge calls bypass this observer.
+failover, even in quiet mode. Paced Claude dispatches also emit `upload_pace`
+with `route` set to `claude`. Native records keep their existing format.
+The shared queue affects `writeMs`, `headersMs` and `localWriteMbps`.
+A gateway can buffer and resend at full speed, so combined WAN traffic can
+exceed the router limit. Direct Claude sessions and separate vision bridge
+calls bypass this observer.
 
 - `at` records settlement in UTC. The `surface` hint is `claude` for the
   Anthropic adapter and `responses` otherwise (including Codex). Any caller

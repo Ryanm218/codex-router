@@ -33,12 +33,16 @@ function emit(sample) {
   console.error("[codex-router] claude_upload " + JSON.stringify(sample));
 }
 
+export function isRoutedClaude(route) {
+  return route?.provider === "custom" && route.slug?.startsWith("custom/claude-");
+}
+
 export function observeClaudeUploads(fetchRoute, claudeSurface, log = emit) {
   let dispatch = 0;
   let claudeAttempt = 0;
   return (route, url, init) => {
     const ordinal = ++dispatch;
-    if (route?.provider !== "custom" || !route.slug?.startsWith("custom/claude-")) {
+    if (!isRoutedClaude(route)) {
       return fetchRoute(route, url, init);
     }
     return measure(route, url, init, ordinal, ++claudeAttempt);

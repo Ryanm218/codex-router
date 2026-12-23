@@ -39,7 +39,7 @@ import { compactionInstructionBoundary } from "./compaction-instructions.mjs";
 import { handlePanelRequest, isPanelRoute } from "./desktop-panel.mjs";
 import { handleGeminiRequest, isGeminiRoute } from "./gemini-surface.mjs";
 import { handleCursorRequest, isCursorRoute } from "./cursor-surface.mjs";
-import { observeClaudeUploads } from "./claude-upload.mjs";
+import { isRoutedClaude, observeClaudeUploads } from "./claude-upload.mjs";
 import { handleClaudeRequest, isClaudeRoute } from "./claude-surface.mjs";
 import { routedClientModels } from "./routed-client-models.mjs";
 import {
@@ -467,6 +467,7 @@ async function fetchForRoute(route, url, init) {
     return rejectGenerationRedirect(await longIdleStreamFetch(url, init, { bodyTimeoutMs: LOCAL_TRANSPORT_IDLE_TIMEOUT_MS }));
   }
   if (!route) return rejectGenerationRedirect(await nativeUpload.fetch(url, init));
+  if (isRoutedClaude(route)) return rejectGenerationRedirect(await nativeUpload.fetchClaude(url, init));
   return rejectGenerationRedirect(await fetch(url, init));
 }
 

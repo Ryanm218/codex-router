@@ -21,6 +21,7 @@ test("disabled and small uploads keep original fetch parameters", async () => {
     const init = { method: "POST", body: Buffer.alloc(size) };
     assert.equal(upload.large(size), false);
     assert.equal(await upload.fetch("unused", init, (_, sent) => sent), init);
+    assert.equal(await upload.fetchClaude("unused", init, (_, sent) => sent), init);
     assert.deepEqual(logs, []);
   }
 });
@@ -32,9 +33,9 @@ function simulated(t) {
   const logs = [];
   const upload = createNativeUpload(8.192, () => now, sample => logs.push(sample));
   const events = [];
-  function send(label, signal, pause) {
+  function send(label, signal, pause, transport = upload.fetch) {
     const body = Buffer.alloc(3 * 8192, label);
-    return upload.fetch("unused", { method: "POST", body, signal }, async (_, init) => {
+    return transport("unused", { method: "POST", body, signal }, async (_, init) => {
       assert.equal(init.duplex, "half");
       assert.equal(new Headers(init.headers).get("content-length"), String(body.length));
       const chunks = [];
@@ -51,7 +52,7 @@ function simulated(t) {
     t.mock.timers.tick(ms);
     await new Promise(resolve => setImmediate(resolve));
   }
-  return { events, send, tick, logs };
+  return { events, send, tick, logs, upload };
 }
 
 test("concurrent uploads share a FIFO with no catch-up after late timers", async t => {
@@ -190,4 +191,44 @@ test("throwing telemetry preserves success and the original transport failure", 
   const failure = new Error("original");
   await assert.rejects(upload.fetch("unused", init, async () => { throw failure; }), err => err === failure);
   assert.equal(calls, 2);
+});
+
+test("native and routed Claude uploads take turns on the same budget", async t => {
+  const { events, send, tick, logs, upload } = simulated(t);
+  const pair = Promise.all([send("n"), send("c", undefined, undefined, upload.fetchClaude)]);
+  await tick(0);
+  for (let i = 0; i < 5; ++i) await tick(8);
+  await pair;
+  assert.deepEqual(events, [["n", 0], ["c", 8], ["n", 16], ["c", 24], ["n", 32], ["c", 40]]);
+  assert.equal("route" in logs[0], false);
+  assert.equal(logs[1].route, "claude");
+  assert.deepEqual(logs.map(s => s.mbps), [4.096, 4.096]);
+});
+
+test("mixed loopback uploads share 10 Mbps and preserve both bodies", async t => {
+  const dispatcher = installStableFetchTransport({ environment: {} });
+  t.after(() => dispatcher.destroy());
+  const received = new Map();
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received.set(req.url, Buffer.concat(chunks));
+    res.end("ok");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const upload = createNativeUpload(10);
+  const size = 524288;
+  const start = performance.now();
+  await Promise.all([upload.fetch, upload.fetchClaude].map(async (send, i) => {
+    const body = Buffer.alloc(size, i);
+    const response = await send(`http://127.0.0.1:${server.address().port}/${i}`, {
+      method: "POST", body, signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(await response.text(), "ok");
+    assert.deepEqual(received.get("/" + i), body);
+  }));
+  const elapsed = performance.now() - start;
+  t.diagnostic(`aggregate ${2 * size / (125 * elapsed)} Mbps in ${elapsed} ms`);
+  assert.ok(elapsed >= (2 * size - 8192) / 1250 - 20);
 });

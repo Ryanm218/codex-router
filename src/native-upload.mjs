@@ -81,6 +81,7 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
     const rounded = value => Number.isFinite(value) ? Number(value.toFixed(3)) : null;
     try {
       observe({
+        ...(progress.claude ? { route: "claude" } : {}),
         state, bytes, limit_mbps: rate,
         initial_wait_ms: rounded(first - pull),
         span_ms: rounded(span),
@@ -92,12 +93,12 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
   }
 
   const large = size => rate > 0 && size > BYPASS;
-  async function send(url, init, fetchImpl = globalThis.fetch) {
+  async function send(url, init, fetchImpl = globalThis.fetch, claude = false) {
     if (!rate || !large(Buffer.byteLength(init.body))) return fetchImpl(url, init);
     const bytes = Buffer.isBuffer(init.body) ? init.body : Buffer.from(init.body);
     const headers = new Headers(init.headers);
     headers.set("content-length", String(bytes.length));
-    const progress = observe && { bytes: 0, logged: false };
+    const progress = observe && { bytes: 0, logged: false, claude };
     const failed = new AbortController();
     const signal = init.signal ? AbortSignal.any([init.signal, failed.signal]) : failed.signal;
     try {
@@ -115,5 +116,9 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
       report(progress, "partial");
     }
   }
-  return { large, fetch: send };
+  return {
+    large,
+    fetch: (url, init, fetchImpl) => send(url, init, fetchImpl),
+    fetchClaude: (url, init, fetchImpl) => send(url, init, fetchImpl, true),
+  };
 }
