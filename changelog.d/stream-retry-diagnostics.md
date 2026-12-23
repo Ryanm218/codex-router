@@ -1,0 +1,1 @@
+- **WebSocket errors now log retry advice and status origin.** The router records bounded metadata without changing retry timing or forwarding raw headers or messages to the diagnostic log.

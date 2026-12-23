@@ -23,6 +23,29 @@ If a recognized older Kimi router is reported:
 
 Neither command prints credential values. Repair refuses unknown router owners.
 
+## A Responses WebSocket retry takes several minutes
+
+Look for `[codex-router] ws_error_attempt` in router stderr. Each JSON record
+describes an attempted error frame. For example, `source=sse_error` with
+`origin=synthetic_502` and `reason=missing` means the bridge added 502 because
+the stream omitted a status. A supplied status came from the internal endpoint
+and may already have been translated. Failure terminals have no mapped status.
+
+Check `errorHeaders` and `eventHeaders` separately for Retry-After advice.
+A seconds value of 311 appears as `{"form":"seconds","ms":311000}`. Numeric JSON
+values have form `number`. Standard HTTP dates use the router clock, with past
+dates marked and reported as zero. Duplicate or combined numeric values are
+ambiguous. The scan checks up to 128 header names and values up to 64 characters.
+Unsupported forms, including obsolete dates, may still have meaning to a client.
+
+Compare UTC `at` with the client's `codex_core::responses_retry` delay and the
+following request to check scheduling and recovery. Concurrent turns can make
+that match uncertain. The record cannot prove delivery or identify a retry.
+Missing advice only describes the outgoing frame. Message text and upstream
+body headers discarded during HTTP error conversion are outside this check,
+as are close frames and failures before upgrade. The diagnostic omits messages,
+IDs and raw headers, and leaves retry decisions to the client.
+
 ## New native models (GPT-6 Astra, GPT-7, etc.)
 
 **Uninstall is never required** to see new OpenAI/Codex native models. While its merged catalog is installed, the router conditionally refreshes the signed-in account catalog itself, watches the resulting model fingerprint plus a lightweight fingerprint of the resolved Codex executable, and republishes when either source changes. A failed or unavailable account request leaves the prior cache untouched and falls back to that cache plus the bundled catalog. Discovery-disabled installs make no account request. Drift is checked on startup and periodically while the router stays running.

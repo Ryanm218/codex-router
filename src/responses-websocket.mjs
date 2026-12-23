@@ -3,6 +3,7 @@ import { constants as bufferConstants } from "node:buffer";
 import { TextDecoder } from "node:util";
 import { boundImagePayload, boundedJsonByteLength, MAX_REQUEST_JSON_DEPTH } from "./prompt-image-budget.mjs";
 
+import { logRetryDiagnostic, recordErrorAttempt } from "./stream-retry-diagnostics.mjs";
 import { authenticatedRoute, secretEqual } from "./caller-auth.mjs";
 import {
   MAX_BODY_BYTES,
@@ -793,12 +794,15 @@ class ResponsesWebSocketPeer {
     return this.socket.write(encodeFrame(opcode, payload));
   }
 
-  sendJson(value) {
-    return this.send(0x1, Buffer.from(JSON.stringify(value), "utf8"));
+  sendJson(value, source, reason) {
+    const observe = source && !this.closed && !this.socket.destroyed && this.socket.writable;
+    const result = this.send(0x1, Buffer.from(JSON.stringify(value), "utf8"));
+    if (observe) recordErrorAttempt(this.options.onRetryDiagnostic, value, source, reason);
+    return result;
   }
 
-  async sendJsonWithBackpressure(value) {
-    if (this.sendJson(value)) return true;
+  async sendJsonWithBackpressure(value, source, reason) {
+    if (this.sendJson(value, source, reason)) return true;
     if (this.closed || this.socket.destroyed) return false;
     await new Promise((resolve) => {
       const finish = () => {
@@ -814,13 +818,13 @@ class ResponsesWebSocketPeer {
     return !this.closed && !this.socket.destroyed;
   }
 
-  sendError(status, error, headers) {
+  sendError(status, error, headers, source = "local_rejection") {
     this.sendJson({
       type: "error",
       status,
       error,
       ...(headers ? { headers } : {}),
-    });
+    }, source);
   }
 
   fail(code, reason) {
@@ -1087,6 +1091,7 @@ class ResponsesWebSocketPeer {
             message: "The local router rejected the Responses request.",
           }),
           responseHeaders(upstream, { includeRateLimits: true }),
+          "http_rejection",
         );
         return;
       }
@@ -1224,9 +1229,18 @@ class ResponsesWebSocketPeer {
           // Native Codex maps WebSocket `error` events only when they carry
           // an HTTP failure status. SSE can instead signal failure by ending
           // its body; the persistent socket has no such turn boundary.
-          if (event.type === "error" &&
-              !(Number.isInteger(event.status) && event.status >= 400 && event.status <= 599)) {
-            event = { ...event, status: 502 };
+          let source;
+          let reason;
+          if (event.type === "error") {
+            source = "sse_error";
+            if (!Number.isInteger(event.status) || event.status < 400 || event.status > 599) {
+              reason = event.status === undefined ? "missing" :
+                !Number.isInteger(event.status) ? "non_integer" : "out_of_range";
+              event = { ...event, status: 502 };
+            }
+          } else if (event.type === "response.failed" || event.type === "response.error" ||
+                     (!event.type && event.error)) {
+            source = "sse_failure_terminal";
           }
           const terminalOutcome = responseOutcomeFromPayload(event);
           if (terminalOutcome !== undefined) {
@@ -1250,7 +1264,7 @@ class ResponsesWebSocketPeer {
               active.continuationOverflow = true;
             }
           }
-          if (!(await this.sendJsonWithBackpressure(event))) return false;
+          if (!(await this.sendJsonWithBackpressure(event, source, reason))) return false;
           if (terminalOutcome !== undefined) {
             if (terminalOutcome === "completed" && event.response &&
                 typeof event.response === "object" && !Array.isArray(event.response)) completed = event.response;
@@ -1279,14 +1293,14 @@ class ResponsesWebSocketPeer {
         this.sendError(502, {
           type: "local_router_stream_failed",
           message: "The internal Responses stream ended before response.completed.",
-        });
+        }, undefined, "stream_failure");
       }
     } catch (error) {
       if (!this.closed && !controller.signal.aborted) {
         this.sendError(502, {
           type: error?.code || "local_router_stream_failed",
           message: "The local router lost the internal Responses stream.",
-        });
+        }, undefined, "stream_failure");
       }
     } finally {
       this.abortController.signal.removeEventListener("abort", onClose);
@@ -1306,6 +1320,7 @@ export function handleResponsesWebSocketUpgrade(
     responsesUrl,
     authenticateUpgrade,
     internalAuthorization,
+    onRetryDiagnostic = logRetryDiagnostic,
     fetchImpl = fetch,
     maxMessageBytes = MAX_BODY_BYTES,
     maxEventBytes = MAX_BUFFERED_RESPONSE_BYTES,
@@ -1394,6 +1409,7 @@ export function handleResponsesWebSocketUpgrade(
     callerKey,
     responsesUrl,
     internalAuthorization,
+    onRetryDiagnostic,
     fetchImpl,
     maxMessageBytes,
     maxEventBytes,

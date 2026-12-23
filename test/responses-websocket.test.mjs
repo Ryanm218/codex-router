@@ -8,6 +8,7 @@ import {
   handleResponsesWebSocketUpgrade,
   RESPONSES_WEBSOCKET_BETA,
 } from "../src/responses-websocket.mjs";
+import { retryAdvice } from "../src/stream-retry-diagnostics.mjs";
 import { unroutedModelError } from "../src/unrouted-model.mjs";
 
 const CALLER_KEY = "test-responses-websocket-caller-capability-0123456789abcdef";
@@ -1760,13 +1761,14 @@ test("drops oversized continuation state so Codex retries the full request", asy
 
 test("streamed errors carry an HTTP failure status so native WebSocket clients terminate the turn", async (t) => {
   const statuses = [undefined, 429, 503, "502", 200];
+  const records = [];
   let calls = 0;
   const { server, port } = await startServer(async (request, response) => {
     for await (const _chunk of request) {}
     const status = statuses[calls++];
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.end(`data: ${JSON.stringify({ type: "error", ...(status === undefined ? {} : { status }), error: { type: "local_router_stream_failed", message: "fixture stream interrupted" } })}\n\n`);
-  });
+  }, { onRetryDiagnostic: record => records.push(record) });
   t.after(() => server.close());
   const { peer } = await connect(port);
   t.after(() => peer.socket.destroy());
@@ -1778,6 +1780,10 @@ test("streamed errors carry an HTTP failure status so native WebSocket clients t
     assert.deepEqual(error.error, { type: "local_router_stream_failed", message: "fixture stream interrupted" });
   }
   assert.equal(calls, statuses.length, "the bridge must not replay failed requests");
+  assert.deepEqual(records.map(r => [r.origin, r.reason]), [
+    ["synthetic_502", "missing"], ["supplied", undefined], ["supplied", undefined],
+    ["synthetic_502", "non_integer"], ["synthetic_502", "out_of_range"],
+  ]);
   peer.close();
 });
 
@@ -2029,4 +2035,101 @@ test("post-terminal cleanup cannot own the queue or certify an unsuccessful cont
       peer.close();
     });
   }
+});
+
+test("retry diagnostics preserve wire errors and never emit provider text", async (t) => {
+  const records = [];
+  const event = {
+    type: "error",
+    headers: { "retry-after": "1", authorization: "private" },
+    error: { type: "server_error", code: "private", message: "private", headers: { "Retry-After": "311" } },
+  };
+  let calls = 0;
+  const { server, port } = await startServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    if (++calls === 2) {
+      response.writeHead(522, { "content-type": "application/json" });
+      return response.end(JSON.stringify({ error: { message: "private" } }));
+    }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end("data: " + JSON.stringify(event) + "\n\n");
+  }, { onRetryDiagnostic(record) { records.push(record); throw new Error("sink failed"); } });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  t.after(() => peer.socket.destroy());
+  peer.sendJson(createRequest());
+  assert.deepEqual(await peer.nextJson(), { ...event, status: 502 });
+  peer.sendJson(createRequest());
+  assert.equal((await peer.nextJson()).status, 522);
+  assert.deepEqual(records.map(r => [r.source, r.status, r.origin, r.errorHeaders.ms, r.eventHeaders.ms]), [
+    ["sse_error", 502, "synthetic_502", 311000, 1000],
+    ["http_rejection", 522, "supplied", undefined, undefined],
+  ]);
+  assert.equal(records[0].errorType, "server_error");
+  assert.equal(records[0].errorCode, "other");
+  assert.doesNotMatch(JSON.stringify(records), /private|authorization/);
+  assert.equal(calls, 2);
+  peer.close();
+});
+
+test("retry advice distinguishes bounded formats without guessing dates or duplicates", () => {
+  const now = Date.UTC(2026, 11, 23);
+  const parse = value => retryAdvice({ "rEtRy-AFTER": value }, now);
+  assert.deepEqual(parse("0"), { form: "seconds", ms: 0 });
+  assert.deepEqual(parse(311), { form: "number", ms: 311000 });
+  assert.deepEqual(parse("Wed, 23 Dec 2026 00:05:11 GMT"), { form: "date", ms: 311000, past: false });
+  assert.deepEqual(parse("Tue, 22 Dec 2026 00:00:00 GMT"), { form: "date", ms: 0, past: true });
+  for (const v of ["Mon, 23 Dec 2026 00:05:11 GMT", "Wednesday, 23-Dec-26 00:05:11 GMT",
+    "Wed Dec 23 00:05:11 2026", -1, null, {}, "2m", "1.2", " ".repeat(64) + "3", "9".repeat(11)]) {
+    assert.deepEqual(parse(v), { form: "unsupported" });
+  }
+  for (const v of [["311"], "1, 311"]) assert.deepEqual(parse(v), { form: "ambiguous" });
+  assert.deepEqual(retryAdvice({ "Retry-After": "2", "retry-after": "3" }, now), { form: "ambiguous" });
+  assert.deepEqual(retryAdvice({ ..."a".repeat(129) }, now), { form: "overflow" });
+});
+
+test("failure terminals, premature EOF and fetch errors stay distinct from successful responses", async (t) => {
+  const records = [];
+  const error = { type: "private", code: "private", message: "private", headers: { private: "private" } };
+  const frames = [
+    { type: "response.failed", response: { id: "private", error } },
+    { type: "response.error", error, code: "private", extra: "private" },
+    { error },
+    { type: "response.completed", response: { id: "resp_ok", status: "completed", output: [] } },
+  ];
+  let calls = 0;
+  const { server, port } = await startServer(() => assert.fail(), {
+    onRetryDiagnostic: r => records.push(r),
+    fetchImpl: async () => {
+      const frame = frames[calls++];
+      if (calls === 6) throw Object.assign(new Error("private"), { code: "ECONNREFUSED" });
+      return new Response(frame ? "data: " + JSON.stringify(frame) + "\n\n" : "", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  t.after(() => server.close());
+  const { peer } = await connect(port);
+  t.after(() => peer.socket.destroy());
+  for (const frame of frames) {
+    peer.sendJson(createRequest());
+    assert.deepEqual(await peer.nextJson(), frame);
+  }
+  assert.equal(records.length, 3);
+  for (const r of records) {
+    assert.equal(r.source, "sse_failure_terminal");
+    assert.equal(r.status, null);
+  }
+  for (let i = 0; i < 2; i++) {
+    peer.sendJson(createRequest());
+    assert.equal((await peer.nextJson()).status, 502);
+    assert.equal(records.at(-1).source, "stream_failure");
+  }
+  assert.equal(records.at(-1).errorType, "ECONNREFUSED");
+  peer.sendJson({ type: "invalid" });
+  assert.equal((await peer.nextJson()).status, 400);
+  assert.equal(records.at(-1).source, "local_rejection");
+  assert.equal(records.length, 6);
+  assert.doesNotMatch(JSON.stringify(records), /private/);
+  peer.close();
 });
