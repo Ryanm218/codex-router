@@ -203,8 +203,10 @@ test("native turns bound screenshot history before reaching the backend", async 
 
 for (const rate of ["0", "10"]) test(`native image 400 retries with fewer older screenshots (Mbps ${rate})`, async () => {
   const attempts = [];
+  const sizes = [];
   const native = await mockServer(async (request, response) => {
     const received = await readBody(request);
+    sizes.push(received.raw.length);
     assert.equal(Number(request.headers["content-length"]), received.raw.length);
     assert.equal(request.headers["transfer-encoding"], undefined);
     const payload = JSON.parse(received.text);
@@ -236,6 +238,15 @@ for (const rate of ["0", "10"]) test(`native image 400 retries with fewer older 
     assert.equal(result.status, 200);
     await result.arrayBuffer();
     assert.equal(attempts.length, 2);
+    const lines = router.testErrors().split("\n").filter(line => line.startsWith("[codex-router] upload_pace "));
+    const logs = lines.map(line => JSON.parse(line.slice(line.indexOf("{"))));
+    assert.deepEqual(logs.map(log => log.bytes), rate === "0" ? [] : sizes);
+    for (const log of logs) {
+      assert.deepEqual(Object.keys(log).sort(), ["at", "bytes", "initial_wait_ms", "limit_mbps", "mbps", "span_ms", "state"]);
+      assert.equal(log.state, "complete");
+      assert.equal(log.limit_mbps, 10);
+      assert.ok(log.mbps > 0 && log.span_ms > 0);
+    }
     assert.equal(attempts[0].length, 5);
     assert.ok(attempts[1].length <= 2);
     assert.equal(attempts[1].at(-1).image_url, input.at(-1).output[0].image_url);

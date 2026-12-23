@@ -67,3 +67,20 @@ Pacing consumes existing timeouts, including the vision deadline and the
 retry budget. Very slow transfers can cause a client to time out and resend.
 Paced requests refuse redirects and do not transparently replay a 421.
 Use the final upstream URL. The router's delivery policy still controls retries.
+
+### Measuring paced uploads
+
+Even in quiet mode, each paced HTTP attempt writes one `[codex-router] upload_pace`
+JSON line to stderr. Retries have their own records. Bypassed requests have none.
+`at` is UTC. `bytes` counts encoded body bytes handed to the transport.
+`complete` means the last slice was offered, independent of HTTP success.
+`partial` freezes the count when fetch settles early, even if later pulls occur.
+
+`initial_wait_ms` measures first pull to first release. `span_ms` measures
+first to last release. `mbps` is the decimal rate of bytes following the first
+8 KiB over that span, rounded to three decimals. No release gives null timings.
+A missing or zero interval gives a null rate. A short final slice can depress
+the result. Backpressure and concurrent requests reduce individual rates.
+`limit_mbps` is shared per process. These measurements describe application
+pacing and exclude server response time. Socket buffering, TLS and retransmits
+make actual WAN throughput different.

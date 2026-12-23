@@ -449,7 +449,9 @@ function isGrokOauthRoute(route) {
   return Boolean(route) && canonicalProviderId(route.provider) === "grok-oauth";
 }
 
-const nativeUpload = createNativeUpload(uploadMbps());
+const nativeUpload = createNativeUpload(uploadMbps(), undefined, sample => {
+  console.error("[codex-router] upload_pace " + JSON.stringify({ at: new Date().toISOString(), ...sample }));
+});
 
 // Grok keeps its stall-guard-sized pool. Local Ollama uses a separate pool
 // whose headers and body idle bounds outlast its LiteLLM timeout.

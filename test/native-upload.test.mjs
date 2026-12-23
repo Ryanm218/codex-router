@@ -16,10 +16,12 @@ test("pacing requires explicit decimal Mbps, with canonical zero overriding lega
 
 test("disabled and small uploads keep original fetch parameters", async () => {
   for (const [rate, size] of [[0, 20000], [10, 16384]]) {
-    const upload = createNativeUpload(rate);
+    const logs = [];
+    const upload = createNativeUpload(rate, undefined, sample => logs.push(sample));
     const init = { method: "POST", body: Buffer.alloc(size) };
     assert.equal(upload.large(size), false);
     assert.equal(await upload.fetch("unused", init, (_, sent) => sent), init);
+    assert.deepEqual(logs, []);
   }
 });
 
@@ -27,7 +29,8 @@ function simulated(t) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 0;
   // Exactly 8 ms per 8192 bytes.
-  const upload = createNativeUpload(8.192, () => now);
+  const logs = [];
+  const upload = createNativeUpload(8.192, () => now, sample => logs.push(sample));
   const events = [];
   function send(label, signal, pause) {
     const body = Buffer.alloc(3 * 8192, label);
@@ -48,22 +51,23 @@ function simulated(t) {
     t.mock.timers.tick(ms);
     await new Promise(resolve => setImmediate(resolve));
   }
-  return { events, send, tick };
+  return { events, send, tick, logs };
 }
 
 test("concurrent uploads share a FIFO with no catch-up after late timers", async t => {
-  const { events, send, tick } = simulated(t);
+  const { events, send, tick, logs } = simulated(t);
   const pair = Promise.all([send("a"), send("b")]);
   await tick(0);
   await tick(80);
   assert.deepEqual(events, [["a", 0], ["b", 80]]);
   for (let i = 0; i < 4; ++i) await tick(8);
   await pair;
+  assert.deepEqual(logs.map(s => [s.initial_wait_ms, s.span_ms, s.mbps]), [[0, 104, 1.26], [80, 32, 4.096]]);
   assert.deepEqual(events.slice(2), [["a", 88], ["b", 96], ["a", 104], ["b", 112]]);
 });
 
 test("backpressure reserves no future slots and an aborted waiter leaves the queue", async t => {
-  const { events, send, tick } = simulated(t);
+  const { events, send, tick, logs } = simulated(t);
   const { promise, resolve } = Promise.withResolvers();
   const slow = send("a", undefined, promise);
   const controller = new AbortController();
@@ -72,6 +76,9 @@ test("backpressure reserves no future slots and an aborted waiter leaves the que
   await tick(0);
   controller.abort();
   await canceled;
+  assert.deepEqual(logs[0], {
+    state: "partial", bytes: 0, limit_mbps: 8.192, initial_wait_ms: null, span_ms: null, mbps: null,
+  });
   for (let i = 0; i < 3; ++i) await tick(8);
   await fast;
   await tick(500);
@@ -139,4 +146,48 @@ test("a rejected transport releases its waiter and preserves error identity", as
     throw failure;
   }), error => error === failure);
   await waiting;
+});
+
+test("a short tail counts only bytes following the first release, without response latency", async () => {
+  let now = 0;
+  const logs = [];
+  const upload = createNativeUpload(8.192, () => now, sample => logs.push(sample));
+  await upload.fetch("private", { body: Buffer.alloc(20480) }, async (_, { body }) => {
+    now = 50;
+    for await (const chunk of body) now += 8;
+    now += 1000;
+  });
+  assert.deepEqual(logs, [{
+    state: "complete", bytes: 20480, limit_mbps: 8.192, initial_wait_ms: 0, span_ms: 16, mbps: 6.144,
+  }]);
+});
+
+test("early response freezes a single partial record even when pulls continue", async () => {
+  const logs = [];
+  const upload = createNativeUpload(20, undefined, sample => logs.push(sample));
+  let stream;
+  await upload.fetch("unused", { body: Buffer.alloc(20000) }, async (_, { body }) => {
+    stream = body;
+    await stream.next();
+    return new Response(null, { status: 413 });
+  });
+  while (!(await stream.next()).done) { /* simulate late transport pulls */ }
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].state, "partial");
+  assert.equal(logs[0].bytes, 8192);
+  assert.equal(logs[0].mbps, null);
+});
+
+test("throwing telemetry preserves success and the original transport failure", async () => {
+  let calls = 0;
+  const upload = createNativeUpload(20, undefined, () => { calls++; throw new Error("log"); });
+  const init = { body: Buffer.alloc(20000) };
+  const ok = new Response();
+  assert.equal(await upload.fetch("unused", init, async (_, { body }) => {
+    for await (const chunk of body) assert.ok(chunk.length);
+    return ok;
+  }), ok);
+  const failure = new Error("original");
+  await assert.rejects(upload.fetch("unused", init, async () => { throw failure; }), err => err === failure);
+  assert.equal(calls, 2);
 });

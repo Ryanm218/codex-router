@@ -1,0 +1,1 @@
+- **Native upload pacing logs.** Each paced attempt reports encoded bytes, initial wait and measured application throughput, including partial transfers.

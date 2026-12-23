@@ -11,7 +11,7 @@ export function uploadMbps(env = process.env) {
 
 // One queue per router process. Charge even the last slice, and never bank
 // unused time. Each generator waits only when pulled by the HTTP transport.
-export function createNativeUpload(rate, now = () => performance.now()) {
+export function createNativeUpload(rate, now = () => performance.now(), observe) {
   const queue = new Set();
   let due = 0;
   let timer;
@@ -54,12 +54,40 @@ export function createNativeUpload(rate, now = () => performance.now()) {
     });
   }
 
-  async function* slices(body, signal) {
+  async function* slices(body, signal, progress) {
+    if (progress) progress.pull = now();
     for (let i = 0; i < body.length; i += CHUNK) {
       const chunk = body.subarray(i, i + CHUNK);
       await wait(chunk.length, signal);
       signal.throwIfAborted();
+      if (progress && !progress.logged) {
+        progress.last = now();
+        progress.first ??= progress.last;
+        progress.bytes += chunk.length;
+        // A transport need not pull again after the last chunk.
+        if (progress.bytes === body.length) report(progress, "complete");
+      }
       yield chunk;
+    }
+  }
+
+  function report(progress, state) {
+    if (!progress || progress.logged) return;
+    progress.logged = true;
+    const { first, last, pull, bytes } = progress;
+    // Only count bytes released AFTER the first grant over this interval.
+    const span = last - first;
+    const mbps = span > 0 ? (bytes - CHUNK) / (125 * span) : NaN;
+    const rounded = value => Number.isFinite(value) ? Number(value.toFixed(3)) : null;
+    try {
+      observe({
+        state, bytes, limit_mbps: rate,
+        initial_wait_ms: rounded(first - pull),
+        span_ms: rounded(span),
+        mbps: rounded(mbps),
+      });
+    } catch {
+      // Diagnostics must never replace a transport result or error.
     }
   }
 
@@ -69,12 +97,13 @@ export function createNativeUpload(rate, now = () => performance.now()) {
     const bytes = Buffer.isBuffer(init.body) ? init.body : Buffer.from(init.body);
     const headers = new Headers(init.headers);
     headers.set("content-length", String(bytes.length));
+    const progress = observe && { bytes: 0, logged: false };
     const failed = new AbortController();
     const signal = init.signal ? AbortSignal.any([init.signal, failed.signal]) : failed.signal;
     try {
       // A streamed POST cannot be replayed automatically at a redirect target.
       const response = await fetchImpl(url, {
-        ...init, headers, body: slices(bytes, signal), duplex: "half", redirect: "manual",
+        ...init, headers, body: slices(bytes, signal, progress), duplex: "half", redirect: "manual",
       });
       return await rejectGenerationRedirect(response);
     } catch (error) {
@@ -82,6 +111,8 @@ export function createNativeUpload(rate, now = () => performance.now()) {
       // without masking the original error used by the delivery classifier.
       failed.abort(error);
       throw error;
+    } finally {
+      report(progress, "partial");
     }
   }
   return { large, fetch: send };
