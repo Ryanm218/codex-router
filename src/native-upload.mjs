@@ -1,6 +1,7 @@
 import { rejectGenerationRedirect } from "./generation-redirect.mjs";
 
 const CHUNK = 8192;
+const STRICT_CHUNK = 4096;
 const BYPASS = 16 * 1024;
 
 export function uploadMbps(env = process.env) {
@@ -11,7 +12,8 @@ export function uploadMbps(env = process.env) {
 
 // One queue per router process. Charge even the last slice, and never bank
 // unused time. Each generator waits only when pulled by the HTTP transport.
-export function createNativeUpload(rate, now = () => performance.now(), observe) {
+export function createNativeUpload(rate, now = () => performance.now(), observe, { strict = false } = {}) {
+  const chunkSize = strict ? STRICT_CHUNK : CHUNK;
   const queue = new Set();
   let due = 0;
   let timer;
@@ -56,13 +58,14 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
 
   async function* slices(body, signal, progress) {
     if (progress) progress.pull = now();
-    for (let i = 0; i < body.length; i += CHUNK) {
-      const chunk = body.subarray(i, i + CHUNK);
+    for (let i = 0; i < body.length; i += chunkSize) {
+      const chunk = body.subarray(i, i + chunkSize);
       await wait(chunk.length, signal);
       signal.throwIfAborted();
       if (progress && !progress.logged) {
         progress.last = now();
         progress.first ??= progress.last;
+        progress.firstBytes ??= chunk.length;
         progress.bytes += chunk.length;
         // A transport need not pull again after the last chunk.
         if (progress.bytes === body.length) report(progress, "complete");
@@ -77,7 +80,7 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
     const { first, last, pull, bytes } = progress;
     // Only count bytes released AFTER the first grant over this interval.
     const span = last - first;
-    const mbps = span > 0 ? (bytes - CHUNK) / (125 * span) : NaN;
+    const mbps = span > 0 ? (bytes - progress.firstBytes) / (125 * span) : NaN;
     const rounded = value => Number.isFinite(value) ? Number(value.toFixed(3)) : null;
     try {
       observe({
@@ -92,7 +95,7 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
     }
   }
 
-  const large = size => rate > 0 && size > BYPASS;
+  const large = size => rate > 0 && size > (strict ? 0 : BYPASS);
   async function send(url, init, fetchImpl = globalThis.fetch, claude = false) {
     if (!rate || !large(Buffer.byteLength(init.body))) return fetchImpl(url, init);
     const bytes = Buffer.isBuffer(init.body) ? init.body : Buffer.from(init.body);

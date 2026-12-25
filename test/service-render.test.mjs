@@ -146,12 +146,16 @@ test("service renders pass only validated native upload rates", () => {
   const testRoot = mkdtempSync(path.join(os.tmpdir(), "upload-service-"));
   try {
     for (const [platform, script] of [["darwin", "service-macos.mjs"], ["linux", "service-linux.mjs"], ["win32", "service-windows.mjs"]]) {
-      const renderRate = rate => serviceCommand(script, platform, testRoot, "render", "codex", root, {
-        MODEL_ROUTER_UPLOAD_MBPS: rate, CODEX_ROUTER_UPLOAD_MBPS: "2.5",
+      const renderRate = (rate, strict) => serviceCommand(script, platform, testRoot, "render", "codex", root, {
+        MODEL_ROUTER_UPLOAD_MBPS: rate, CODEX_ROUTER_UPLOAD_MBPS: "2.5", MODEL_ROUTER_STRICT_UPLOAD: strict,
       });
       assert.match(renderRate(undefined), /MODEL_ROUTER_UPLOAD_MBPS[^\d]*2\.5/);
       assert.doesNotMatch(renderRate("bad;value"), /bad;value|UPLOAD_MBPS/);
       assert.doesNotMatch(renderRate("0"), /UPLOAD_MBPS/);
+      assert.match(renderRate("20", "1"), /MODEL_ROUTER_STRICT_UPLOAD/);
+      for (const [rate, strict] of [["0", "1"], ["bad", "1"], ["20", "true"]]) {
+        assert.doesNotMatch(renderRate(rate, strict), /STRICT_UPLOAD/);
+      }
     }
   } finally {
     rmSync(testRoot, { recursive: true, force: true });

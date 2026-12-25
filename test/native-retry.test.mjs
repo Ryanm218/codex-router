@@ -1091,3 +1091,40 @@ test("a routed terminal stays successful when the WebSocket edge closes its comp
     });
   }
 });
+
+for (const strict of [false, true]) test(`small native turn upgrade selection (strict=${strict})`, async () => {
+  const bodies = [];
+  const native = await mockServer(async (request, response) => {
+    bodies.push(await readBody(request));
+    response.writeHead(429, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "synthetic limit" } }));
+  });
+  let upgrades = 0;
+  native.server.on("upgrade", (_, socket) => { upgrades++; socket.destroy(); });
+  const stateDir = stateDirectory();
+  const routerPort = await openPort();
+  const router = startRouter({
+    nativePort: native.port, routerPort, stateDir, retries: 0,
+    overrides: { MODEL_ROUTER_UPLOAD_MBPS: "20", MODEL_ROUTER_STRICT_UPLOAD: strict ? "1" : "0", http_proxy: "", https_proxy: "", MODEL_ROUTER_NATIVE_TRANSPORT: "websocket" },
+  });
+  try {
+    await waitFor(routerBase(routerPort) + "/models", router);
+    const result = await fetch(routerBase(routerPort) + "/responses", {
+      method: "POST",
+      headers: { Authorization: "Bearer synthetic-native-caller", "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", stream: true, input: [{ role: "user", content: "strict-small-probe" }] }),
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(result.status, 429, await result.text());
+    assert.equal(upgrades, strict ? 0 : 1);
+    assert.equal(bodies.length, 1);
+    assert.ok(bodies[0].raw.length < 16384);
+    assert.match(bodies[0].text, /strict-small-probe/);
+    assert.equal(router.testErrors().split(" upload_pace ").length, strict ? 2 : 1);
+  } finally {
+    await stopChild(router);
+    native.server.closeAllConnections();
+    await closeServer(native.server);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

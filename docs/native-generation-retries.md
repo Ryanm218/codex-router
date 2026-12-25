@@ -52,12 +52,25 @@ to zero, regenerate any installed service with that setting and restart.
 
 Each process shares one FIFO across native turns, compaction, native vision,
 agent payload relays, native image/search POSTs and routed Claude requests
-(custom provider with a `custom/claude-*` slug). Each attempt streams the
+(custom provider with a `custom/claude-*` slug). By default each attempt streams the
 encoded bytes in slices of at most 8 KiB. Bodies of 16 KiB or less after
 compression, replies and other routed providers bypass the limit. When pacing is
 enabled, native WebSocket candidates over 16 KiB of plain JSON choose HTTP
 before opening a socket. Compression can then make them small enough to bypass
 pacing. Most long conversations may therefore use HTTP.
+
+With a valid upload rate, set `MODEL_ROUTER_STRICT_UPLOAD=1` to share
+the queue across every nonempty body on those paths. Strict mode limits
+individual grants to 4 KiB and selects HTTP for native generation before
+opening a WebSocket. Even small requests, including native image and search
+POSTs, now wait in line, emit pacing metadata, refuse redirects and lose
+transparent 421 replay. This can increase request latency. To restore legacy
+behavior, unset the strict flag, regenerate the service and restart when idle.
+
+This setting covers routed Claude generation through fetchForRoute. A local
+gateway can buffer data and burst again upstream. Direct Codex and Claude
+connections, other providers, non-native vision, search sidecars, embeddings
+and decision calls are outside this queue. Download traffic is unchanged.
 
 This limits production of request bytes. Timer delays can reduce throughput.
 Socket buffering, TLS, retransmission, other processes and small requests can
@@ -79,7 +92,7 @@ JSON line to stderr. Retries have their own records. Bypassed requests have none
 
 `initial_wait_ms` measures first pull to first release. `span_ms` measures
 first to last release. `mbps` is the decimal rate of bytes following the first
-8 KiB over that span, rounded to three decimals. No release gives null timings.
+grant (up to 8 KiB by default or 4 KiB in strict mode) over that span, rounded to three decimals. No release gives null timings.
 A missing or zero interval gives a null rate. A short final slice can depress
 the result. Backpressure and concurrent requests reduce individual rates.
 `limit_mbps` is shared per process. These measurements describe application

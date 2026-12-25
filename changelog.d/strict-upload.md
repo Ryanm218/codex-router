@@ -1,0 +1,1 @@
+- **Codex and routed Claude can share a tighter upload limit for small requests.** With upload pacing configured, set `MODEL_ROUTER_STRICT_UPLOAD=1` to queue nonempty generation bodies in 4 KiB slices and use HTTP for native turns. Direct connections remain outside the router.

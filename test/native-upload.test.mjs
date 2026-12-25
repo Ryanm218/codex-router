@@ -205,7 +205,7 @@ test("native and routed Claude uploads take turns on the same budget", async t =
   assert.deepEqual(logs.map(s => s.mbps), [4.096, 4.096]);
 });
 
-test("mixed loopback uploads share 10 Mbps and preserve both bodies", async t => {
+for (const strict of [false, true]) test(`mixed loopback uploads share 10 Mbps and preserve both bodies (strict=${strict})`, async t => {
   const dispatcher = installStableFetchTransport({ environment: {} });
   t.after(() => dispatcher.destroy());
   const received = new Map();
@@ -217,7 +217,7 @@ test("mixed loopback uploads share 10 Mbps and preserve both bodies", async t =>
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  const upload = createNativeUpload(10);
+  const upload = createNativeUpload(10, undefined, undefined, { strict });
   const size = 524288;
   const start = performance.now();
   await Promise.all([upload.fetch, upload.fetchClaude].map(async (send, i) => {
@@ -231,4 +231,34 @@ test("mixed loopback uploads share 10 Mbps and preserve both bodies", async t =>
   const elapsed = performance.now() - start;
   t.diagnostic(`aggregate ${2 * size / (125 * elapsed)} Mbps in ${elapsed} ms`);
   assert.ok(elapsed >= (2 * size - 8192) / 1250 - 20);
+});
+
+test("strict uploads charge tiny bodies, split grants and discard idle credit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  const logs = [];
+  const upload = createNativeUpload(8.192, () => now, value => logs.push(value), { strict: true });
+  assert.equal(upload.large(0), false);
+  assert.equal(upload.large(1), true);
+  const events = [];
+  const send = (fn, size) => fn("unused", { body: Buffer.alloc(size) }, async (_, init) => {
+    const chunks = [];
+    for await (const chunk of init.body) {
+      events.push([now, chunk.length]);
+      chunks.push(chunk);
+    }
+    assert.equal(Buffer.concat(chunks).length, size);
+  });
+  const both = Promise.all([send(upload.fetch, 8192), send(upload.fetchClaude, 128)]);
+  for (const ms of [0, 40, 1]) {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await both;
+  assert.deepEqual(events, [[0, 4096], [40, 128], [41, 4096]]);
+  assert.equal(logs[0].route, "claude");
+  assert.equal(logs[0].mbps, null);
+  assert.equal(logs[1].mbps, 0.799);
+  assert.equal(createNativeUpload(0, undefined, undefined, { strict: true }).large(1), false);
 });
