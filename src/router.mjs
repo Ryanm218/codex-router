@@ -1,3 +1,4 @@
+import { adaptiveBudget } from "./adaptive-upload.mjs";
 import { createNativeUpload, uploadMbps } from "./native-upload.mjs";
 import { AGENT_PAYLOAD_RELAY_TOOL, agentRelayHeaders, agentRelayError, parseAgentRelayResponse } from "./agent-payload-relay.mjs";
 import { compatibilityLayerError } from "./compatibility-layer-state.mjs";
@@ -450,9 +451,10 @@ function isGrokOauthRoute(route) {
   return Boolean(route) && canonicalProviderId(route.provider) === "grok-oauth";
 }
 
-const nativeUpload = createNativeUpload(uploadMbps(), undefined, sample => {
+const configuredUpload = uploadMbps();
+const nativeUpload = createNativeUpload(configuredUpload, undefined, sample => {
   console.error("[codex-router] upload_pace " + JSON.stringify({ at: new Date().toISOString(), ...sample }));
-});
+}, configuredUpload ? adaptiveBudget() : undefined);
 
 // Grok keeps its stall-guard-sized pool. Local Ollama uses a separate pool
 // whose headers and body idle bounds outlast its LiteLLM timeout.

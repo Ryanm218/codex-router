@@ -1,0 +1,1 @@
+- Add opt-in adaptive upload pacing for native and routed Claude requests using a local WAN quality budget.

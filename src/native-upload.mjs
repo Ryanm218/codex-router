@@ -11,7 +11,7 @@ export function uploadMbps(env = process.env) {
 
 // One queue per router process. Charge even the last slice, and never bank
 // unused time. Each generator waits only when pulled by the HTTP transport.
-export function createNativeUpload(rate, now = () => performance.now(), observe) {
+export function createNativeUpload(rate, now = () => performance.now(), observe, budget) {
   const queue = new Set();
   let due = 0;
   let timer;
@@ -25,16 +25,21 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
     }
     const next = queue.values().next().value;
     queue.delete(next);
-    due = time + next.bytes / (rate * 125);
+    const limit = budget ? Math.min(rate, budget()) : rate;
+    if (budget && next.progress) {
+      next.progress.min = Math.min(next.progress.min ?? rate, limit);
+      next.progress.lastLimit = limit;
+    }
+    due = time + next.bytes / (limit * 125);
     next.grant();
     if (queue.size) pump();
   }
 
-  function wait(bytes, signal) {
+  function wait(bytes, signal, progress) {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
       const entry = {
-        bytes,
+        bytes, progress,
         grant() {
           signal.removeEventListener("abort", cancel);
           resolve();
@@ -58,7 +63,7 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
     if (progress) progress.pull = now();
     for (let i = 0; i < body.length; i += CHUNK) {
       const chunk = body.subarray(i, i + CHUNK);
-      await wait(chunk.length, signal);
+      await wait(chunk.length, signal, progress);
       signal.throwIfAborted();
       if (progress && !progress.logged) {
         progress.last = now();
@@ -83,6 +88,7 @@ export function createNativeUpload(rate, now = () => performance.now(), observe)
       observe({
         ...(progress.claude ? { route: "claude" } : {}),
         state, bytes, limit_mbps: rate,
+        ...(budget ? { adaptive_min_mbps: progress.min ?? null, adaptive_last_mbps: progress.lastLimit ?? null } : {}),
         initial_wait_ms: rounded(first - pull),
         span_ms: rounded(span),
         mbps: rounded(mbps),

@@ -593,6 +593,7 @@ export function responsesWsServiceEnvironment(environment = process.env) {
   const values = {};
   const rate = uploadMbps(environment);
   if (rate) values.MODEL_ROUTER_UPLOAD_MBPS = String(rate);
+  if (rate && environment.MODEL_ROUTER_ADAPTIVE_UPLOAD === "1") values.MODEL_ROUTER_ADAPTIVE_UPLOAD = "1";
   for (const name of [
     "MODEL_ROUTER_NATIVE_TRANSPORT",
     "CODEX_ROUTER_NATIVE_TRANSPORT",
