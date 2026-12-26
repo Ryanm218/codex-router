@@ -72,7 +72,15 @@ gateway can buffer data and burst again upstream. Direct Codex and Claude
 connections, other providers, non-native vision, search sidecars, embeddings
 and decision calls are outside this queue. Download traffic is unchanged.
 
-This limits production of request bytes. Timer delays can reduce throughput.
+The queue limits request body bytes. An outstanding timer can recover up to
+2 ms of scheduling delay, only below both adjacent slot lengths. A stall,
+an idle pull or a change of waiting head gets no credit. From the first
+grant, the byte allowance is the configured rate times elapsed time plus
+one maximum grant. A rolling interval can also include the recovered delay.
+At 20 Mbps, 50 ms allows up to 138,192 bytes by default or 133,192 in strict
+mode. Per-attempt Mbps can exceed the setting on short spans, particularly
+with just two slices. TCP and TLS overhead are additional. Timer delays can
+still reduce throughput.
 Socket buffering, TLS, retransmission, other processes and small requests can
 still cause bursts. Pick a ceiling below the sustained upload capacity.
 At 10 Mbps, 1.5 MB takes at least about 1.2 seconds by itself. At 3 Mbps

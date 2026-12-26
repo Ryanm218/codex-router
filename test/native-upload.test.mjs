@@ -262,3 +262,82 @@ test("strict uploads charge tiny bodies, split grants and discard idle credit", 
   assert.equal(logs[1].mbps, 0.799);
   assert.equal(createNativeUpload(0, undefined, undefined, { strict: true }).large(1), false);
 });
+
+test("only the waiting head recovers bounded jitter, stalls reset the schedule", async t => {
+  const { events, send, tick } = simulated(t);
+  const pair = Promise.all([send("a"), send("b"), send("c")]);
+  for (const ms of [0, 10, 6, 16, 7, 1, 15, 6, 8, 8]) await tick(ms);
+  await pair;
+  assert.deepEqual(events.map(e => e[1]), [0, 10, 16, 32, 40, 55, 61, 69, 77]);
+});
+
+test("cancelled head cannot donate timer credit to the next waiter", async t => {
+  const { events, send, tick } = simulated(t);
+  const cancel = new AbortController();
+  const a = send("a");
+  const rejected = assert.rejects(send("b", cancel.signal));
+  const c = send("c");
+  await tick(0);
+  cancel.abort();
+  await rejected;
+  for (const ms of [10, 6, 2, 8, 8, 8]) await tick(ms);
+  await Promise.all([a,c]);
+  assert.deepEqual(events.map(e => e[1]), [0,10,18,26,34,42]);
+});
+
+test("strict direct pull after a late timer starts a fresh slot", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  const pacer = createNativeUpload(8.192, () => now, undefined, {strict:true});
+  const times = [];
+  const sending = pacer.fetch("unused", {body: Buffer.alloc(4*4096)}, async (_, {body}) => {
+    for await (const chunk of body) {
+      times.push(now);
+      if (times.length === 2) now = 9;
+    }
+  });
+  for (const delta of [0, 6, 3, 1]) {
+    now += delta;
+    t.mock.timers.tick(delta);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await sending;
+  assert.deepEqual(times, [0,6,9,13]);
+});
+
+for (const strict of [false, true]) {
+  test("absolute and rolling grant bounds under jitter, strict=" + strict, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let clock = 0;
+    let seed = 27;
+    for (const rate of [20, 7.25, 1]) {
+      const upload = createNativeUpload(rate, () => clock, undefined, { strict });
+      const max = strict ? 4096 : 8192;
+      const bytes = rate * 125;
+      const events = [];
+      const send = async (_, {body}) => {
+        for await (const part of body) events.push([clock,part.length]);
+      };
+      const size = max * 32 + 71;
+      const both = Promise.all([upload.fetch("a", {body:Buffer.alloc(size)}, send),
+        upload.fetchClaude("b", {body:Buffer.alloc(size)}, send)]);
+      for (let i=0; events.length<66 && i<300; i++) {
+        seed = (seed*16807)%2147483647;
+        const step = i===0 ? 0 : Math.max(1, Math.floor(max/bytes) + seed%6 - 2);
+        clock += step;
+        t.mock.timers.tick(step);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(events.length,66);
+      await both;
+      for (let i=0; i<events.length; i++) {
+        let total=0;
+        for (let j=i; j<events.length; j++) {
+          total+=events[j][1];
+          const extra = i ? Math.min(max, 2*bytes) : 0;
+          assert.ok(total <= (events[j][0]-events[i][0])*bytes + max + extra + 1e-6);
+        }
+      }
+    }
+  });
+}

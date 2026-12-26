@@ -10,24 +10,32 @@ export function uploadMbps(env = process.env) {
   return /^\d+(?:\.\d+)?$/.test(raw) && rate >= 1 && rate <= 20 ? rate : 0;
 }
 
-// One queue per router process. Charge even the last slice, and never bank
-// unused time. Each generator waits only when pulled by the HTTP transport.
+// One FIFO charges even the last slice. Only an actively waiting head can
+// recover bounded timer jitter. Idle time and stalled pulls earn no credit.
 export function createNativeUpload(rate, now = () => performance.now(), observe, { strict = false } = {}) {
   const chunkSize = strict ? STRICT_CHUNK : CHUNK;
   const queue = new Set();
   let due = 0;
   let timer;
-  function pump() {
+  let previousSlot = 0;
+  function pump(armed) {
     timer = undefined;
     if (!queue.size) return;
     const time = now();
+    const next = queue.values().next().value;
     if (due > time) {
-      timer = setTimeout(pump, Math.ceil(due - time));
+      // Round down and recheck on early wake, never spin or release early.
+      timer = setTimeout(() => pump(armed ?? next), Math.max(1, Math.floor(due - time)));
       return;
     }
-    const next = queue.values().next().value;
     queue.delete(next);
-    due = time + next.bytes / (rate * 125);
+    const slot = next.bytes / (rate * 125);
+    const late = time - due;
+    const credit = armed === next && late < previousSlot && late < slot
+      ? Math.min(late, 2) : 0;
+    const deadline = Math.max(due, time - credit) + slot;
+    due = deadline > time ? deadline : time + slot;
+    previousSlot = slot;
     next.grant();
     if (queue.size) pump();
   }

@@ -1,0 +1,1 @@
+- **Upload pacing recovers small timer delays** for queued Codex and routed Claude bodies without increasing slice sizes. The configured limit applies to body bytes over time. Short intervals can exceed it.
